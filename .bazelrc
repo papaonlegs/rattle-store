@@ -1,0 +1,3 @@
+# House modules resolve through the Rattle registry, then the Bazel Central Registry.
+common --registry=https://rattle-registry-261221.web.app
+common --registry=https://bcr.bazel.build

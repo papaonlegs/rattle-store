@@ -1,0 +1,129 @@
+from RattleGenerated.Prelude use ThisTarget, ◌≡◌, ⊤
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length
+from Rattle.rattle_store.crate.given {𝓁} use
+    check_record-given, row_lower_bound-given, entry_lower_bound-given, value_lower_bound-given,
+    raw_set-given, impl-State-scan-given, impl-State-scan_back-given, impl-State-lookup-given,
+    unique_clash-given, restore-given, take_bytes-given, take_row-given, decode_effects-given,
+    snapshot_records-given, rebuild_indexes-given, index_entries-given, load_snapshot-given
+
+-- Every loop here needs only bounds and a measure: the pure core is proved
+-- total and panic-free, not functionally correct, and these say no more than
+-- that requires.
+
+abbrev pub check_record : check_record-given
+check_record = record {
+  loop-i = λ now. now.i ≤ length now.fields.now;
+  loop-i-measure = λ now. length now.fields - now.i;
+}
+
+abbrev pub row_lower_bound : row_lower_bound-given
+row_lower_bound = record {
+  loop-lo = λ now. (now.lo ≤ now.hi) × (now.hi ≤ length now.rows.now);
+  loop-lo-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub entry_lower_bound : entry_lower_bound-given
+entry_lower_bound = record {
+  loop-lo = λ now. (now.lo ≤ now.hi) × (now.hi ≤ length now.entries.now);
+  loop-lo-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub value_lower_bound : value_lower_bound-given
+value_lower_bound = record {
+  loop-lo = λ now. (now.lo ≤ now.hi) × (now.hi ≤ length now.entries.now);
+  loop-lo-measure = λ now. now.hi - now.lo;
+}
+
+abbrev pub raw_set : raw_set-given
+raw_set = record {
+  loop-i = λ now. now.i ≤ now.count;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub impl-State-scan : impl-State-scan-given
+impl-State-scan = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.rows - now.at;
+}
+
+abbrev pub impl-State-scan_back : impl-State-scan_back-given
+impl-State-scan_back = record {
+  loop-left = λ now. now.left ≤ length now.rows.now;
+  loop-left-measure = λ now. now.left;
+}
+
+abbrev pub impl-State-lookup : impl-State-lookup-given
+impl-State-lookup = record {
+  loop-i = λ now. now.i ≤ length now.t.now.indexes;
+  loop-i-measure = λ now. length now.t.indexes - now.i;
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.entries - now.at;
+}
+
+abbrev pub unique_clash : unique_clash-given
+unique_clash = record {
+  loop-n = λ now. now.n ≤ length now.t.now.indexes;
+  loop-n-measure = λ now. length now.t.indexes - now.n;
+  loop-at = λ now. now.n < length now.t.now.indexes;
+  loop-at-measure = λ now. length now.ix.entries - now.at;
+}
+
+abbrev pub restore : restore-given
+restore = record {
+  loop-left = λ now. ⊤;
+  loop-left-measure = λ now. now.left;
+  loop-i = λ now. now.i ≤ now.count;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub take_bytes : take_bytes-given
+take_bytes = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub take_row : take_row-given
+take_row = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub decode_effects : decode_effects-given
+decode_effects = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub snapshot_records : snapshot_records-given
+snapshot_records = record {
+  loop-t = λ now. now.t ≤ length now.state.now.tables;
+  loop-t-measure = λ now. length now.state.tables - now.t;
+  loop-i = λ now. now.i ≤ length now.state.now.tables;
+  loop-i-measure = λ now. length now.state.tables - now.i;
+  loop-j = λ now. (now.j ≤ length now.rows.now) × (now.i < length now.state.now.tables);
+  loop-j-measure = λ now. length now.rows - now.j;
+}
+
+abbrev pub rebuild_indexes : rebuild_indexes-given
+rebuild_indexes = record {
+  loop-i = λ now. now.i ≤ now.count;
+  loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub index_entries : index_entries-given
+index_entries = record {
+  loop-j = λ now. now.j ≤ length now.rows.now;
+  loop-j-measure = λ now. length now.rows - now.j;
+}
+
+abbrev pub load_snapshot : load_snapshot-given
+load_snapshot = record {
+  loop-i = λ now. now.i ≤ now.count;
+  loop-i-measure = λ now. now.count - now.i;
+  loop-r = λ now. now.r ≤ length now.records.now;
+  loop-r-measure = λ now. length now.records - now.r;
+  loop-j = λ now. now.j ≤ now.tables;
+  loop-j-measure = λ now. now.tables - now.j;
+}

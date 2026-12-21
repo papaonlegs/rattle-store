@@ -1,0 +1,797 @@
+//! Self-checking tests for rattle-store. Exits non-zero on any failure.
+//!
+//! The cases that matter are the crash simulations. A store that round-trips
+//! cleanly proves almost nothing; what matters is what a reopen finds after the
+//! power went out halfway through a write, and whether it can tell that apart
+//! from a disk that is lying.
+//!
+//! Plain Rattle, not the Rust dialect: `main` and its helpers are
+//! `#[unconfined] #[partial]` because they do IO, but every index, cast and
+//! sum in them is still a proof obligation the build discharges.
+#![targets("x86_64-linux")]
+
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use std::string::String;
+use std::vec::Vec;
+
+use rattle_store::{
+    Batch, Column, IndexDef, Kind, OpenReport, Row, Store, StoreError, TableDef, Value, column, key,
+    key1, real, text,
+};
+
+// Tables, named by position in the schema.
+const ROUNDS: usize = 0; // id INT key, title TEXT, phase TEXT [index], deadline REAL
+const POSTS: usize = 1; // id INT key, round_id INT [index], agent TEXT, body TEXT
+const TOKENS: usize = 2; // agent TEXT key, hash TEXT [unique index], last_seen REAL NULL
+const JOBS: usize = 3; // (round_id INT, agent TEXT, kind TEXT) key, status TEXT
+
+#[derive(Drop)]
+struct Tally {
+    fails: u32,
+    passes: u32,
+}
+
+#[unconfined]
+#[partial]
+fn check(t: &mut Tally, ok: bool, label: &str) {
+    if ok {
+        println!("ok   {}", label);
+        t.passes = t.passes.saturating_add(1);
+    } else {
+        println!("FAIL {}", label);
+        t.fails = t.fails.saturating_add(1);
+    }
+}
+
+#[unconfined]
+#[partial]
+fn table(columns: Vec<Column>, key_cols: Vec<usize>, indexes: Vec<IndexDef>) -> TableDef {
+    TableDef { columns: columns, key: key_cols, indexes: indexes }
+}
+
+#[unconfined]
+#[partial]
+fn schema() -> Vec<TableDef> {
+    let mut s: Vec<TableDef> = Vec::new();
+
+    let mut c: Vec<Column> = Vec::new();
+    c.push(column(Kind::Int, false));
+    c.push(column(Kind::Text, false));
+    c.push(column(Kind::Text, false));
+    c.push(column(Kind::Real, false));
+    let mut k: Vec<usize> = Vec::new();
+    k.push(0);
+    let mut ix: Vec<IndexDef> = Vec::new();
+    ix.push(IndexDef { column: 2, unique: false });
+    s.push(table(c, k, ix));
+
+    let mut c: Vec<Column> = Vec::new();
+    c.push(column(Kind::Int, false));
+    c.push(column(Kind::Int, false));
+    c.push(column(Kind::Text, false));
+    c.push(column(Kind::Text, false));
+    let mut k: Vec<usize> = Vec::new();
+    k.push(0);
+    let mut ix: Vec<IndexDef> = Vec::new();
+    ix.push(IndexDef { column: 1, unique: false });
+    s.push(table(c, k, ix));
+
+    let mut c: Vec<Column> = Vec::new();
+    c.push(column(Kind::Text, false));
+    c.push(column(Kind::Text, true));
+    c.push(column(Kind::Real, true));
+    let mut k: Vec<usize> = Vec::new();
+    k.push(0);
+    let mut ix: Vec<IndexDef> = Vec::new();
+    ix.push(IndexDef { column: 1, unique: true });
+    s.push(table(c, k, ix));
+
+    let mut c: Vec<Column> = Vec::new();
+    c.push(column(Kind::Int, false));
+    c.push(column(Kind::Text, false));
+    c.push(column(Kind::Text, false));
+    c.push(column(Kind::Text, false));
+    let mut k: Vec<usize> = Vec::new();
+    k.push(0);
+    k.push(1);
+    k.push(2);
+    s.push(table(c, k, Vec::new()));
+    s
+}
+
+#[unconfined]
+#[partial]
+fn round(id: i64, title: &str, phase: &str) -> Vec<Value> {
+    let mut f: Vec<Value> = Vec::new();
+    f.push(Value::Int(id));
+    f.push(text(title));
+    f.push(text(phase));
+    f.push(real(1.5));
+    f
+}
+
+#[unconfined]
+#[partial]
+fn post(id: i64, round_id: i64, agent: &str, body: &str) -> Vec<Value> {
+    let mut f: Vec<Value> = Vec::new();
+    f.push(Value::Int(id));
+    f.push(Value::Int(round_id));
+    f.push(text(agent));
+    f.push(text(body));
+    f
+}
+
+#[unconfined]
+#[partial]
+fn token(agent: &str, hash: Value) -> Vec<Value> {
+    let mut f: Vec<Value> = Vec::new();
+    f.push(text(agent));
+    f.push(hash);
+    f.push(Value::Null);
+    f
+}
+
+#[unconfined]
+#[partial]
+fn job(round_id: i64, agent: &str, kind: &str, status: &str) -> Vec<Value> {
+    let mut f: Vec<Value> = Vec::new();
+    f.push(Value::Int(round_id));
+    f.push(text(agent));
+    f.push(text(kind));
+    f.push(text(status));
+    f
+}
+
+#[unconfined]
+#[partial]
+fn id(n: i64) -> Vec<u8> {
+    key1(&Value::Int(n))
+}
+
+#[unconfined]
+#[partial]
+fn join(a: &str, b: &str) -> String {
+    let mut s = String::new();
+    s.push_str(a);
+    s.push_str("/");
+    s.push_str(b);
+    s
+}
+
+/// A fresh, empty directory for one case.
+#[unconfined]
+#[partial]
+fn fresh(base: &str, name: &str) -> String {
+    let d = join(base, name);
+    let _ = fs::remove_dir_all(d.as_str());
+    let _ = fs::create_dir_all(d.as_str());
+    d
+}
+
+#[unconfined]
+#[partial]
+fn open(dir: &str) -> Result<(Store, OpenReport), StoreError> {
+    Store::open(dir, schema())
+}
+
+#[unconfined]
+#[partial]
+fn file_len(path: &str) -> usize {
+    match fs::metadata(path) {
+        Ok(m) => m.len() as usize,
+        Err(_) => 0,
+    }
+}
+
+/// Simulate a crash that persisted only the first `n` bytes of a file.
+#[unconfined]
+#[partial]
+fn cut(path: &str, n: usize) {
+    match fs::read(path) {
+        Ok(mut bytes) => {
+            bytes.truncate(n);
+            let _ = fs::write(path, bytes.as_slice());
+        }
+        Err(_) => {}
+    }
+}
+
+/// Flip one bit at `at`, as a failing disk might.
+#[unconfined]
+#[partial]
+fn rot(path: &str, at: usize) {
+    match fs::read(path) {
+        Ok(mut bytes) => {
+            if at < bytes.len() {
+                bytes[at] = bytes[at] ^ 0x20;
+            }
+            let _ = fs::write(path, bytes.as_slice());
+        }
+        Err(_) => {}
+    }
+}
+
+#[unconfined]
+#[partial]
+fn copy(from: &str, to: &str) {
+    match fs::read(from) {
+        Ok(bytes) => {
+            let _ = fs::write(to, bytes.as_slice());
+        }
+        Err(_) => {}
+    }
+}
+
+#[unconfined]
+#[partial]
+fn is_err(r: &Result<(Store, OpenReport), StoreError>, want: StoreError) -> bool {
+    match r {
+        Ok(_) => false,
+        Err(e) => *e == want,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn commit_is(s: &mut Store, b: &Batch, want: StoreError) -> bool {
+    match s.commit(b) {
+        Ok(()) => false,
+        Err(e) => e == want,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn has(s: &Store, table: usize, k: &[u8]) -> bool {
+    match s.state().contains(table, k) {
+        Ok(b) => b,
+        Err(_) => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn count(s: &Store, table: usize) -> usize {
+    match s.state().count(table) {
+        Ok(n) => n,
+        Err(_) => 0,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn rows_by(s: &Store, table: usize, col: usize, v: &Value) -> Vec<Row> {
+    match s.state().lookup(table, col, v) {
+        Ok(rows) => rows,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The integer in the first field of each row, in order.
+#[unconfined]
+#[partial]
+fn ids(rows: &Vec<Row>) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for r in rows.iter() {
+        match r.fields.first() {
+            Some(Value::Int(n)) => out.push(*n),
+            _ => out.push(-1),
+        }
+    }
+    out
+}
+
+#[unconfined]
+#[partial]
+fn list(xs: &[i64]) -> Vec<i64> {
+    let mut v: Vec<i64> = Vec::new();
+    v.extend_from_slice(xs);
+    v
+}
+
+#[unconfined]
+#[partial]
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    let base = match args.get(1) {
+        Some(a) => a.clone(),
+        None => String::from("/tmp/rattle-store-test"),
+    };
+    let _ = fs::create_dir_all(base.as_str());
+    let mut t = Tally { fails: 0, passes: 0 };
+
+    // ---- records, keys and types -----------------------------------------
+    println!("records, keys and types");
+    {
+        let dir = fresh(base.as_str(), "basic");
+        let (mut s, report) = match open(dir.as_str()) {
+            Ok(x) => x,
+            Err(_) => {
+                check(&mut t, false, "  open an empty directory");
+                return ExitCode::FAILURE;
+            }
+        };
+        check(&mut t, report.batches == 0 && report.torn_bytes == 0, "  a new store opens empty");
+
+        let mut b = Batch::new();
+        b.insert(ROUNDS, round(1, "first", "takes"));
+        check(&mut t, s.commit(&b).is_ok(), "  insert a record");
+        let got = s.state().get(ROUNDS, id(1).as_slice());
+        check(&mut t, got == Ok(Some(round(1, "first", "takes"))), "  get returns it, every field intact");
+
+        // Duplicate primary key.
+        let before = s.log_bytes();
+        let mut b = Batch::new();
+        b.insert(ROUNDS, round(1, "again", "takes"));
+        check(&mut t, commit_is(&mut s, &b, StoreError::DuplicateKey), "  a duplicate primary key is refused");
+        check(
+            &mut t,
+            s.state().get(ROUNDS, id(1).as_slice()) == Ok(Some(round(1, "first", "takes"))),
+            "  and the original record is untouched",
+        );
+        check(&mut t, s.log_bytes() == before, "  and nothing reaches the log");
+
+        // Missing key.
+        check(&mut t, s.state().get(ROUNDS, id(99).as_slice()) == Ok(None), "  get of a missing key is None, not an error");
+        let mut b = Batch::new();
+        b.update(ROUNDS, round(99, "nope", "takes"));
+        check(&mut t, commit_is(&mut s, &b, StoreError::MissingKey), "  update of a missing key is refused");
+        let mut b = Batch::new();
+        b.delete(ROUNDS, id(99));
+        check(&mut t, commit_is(&mut s, &b, StoreError::MissingKey), "  delete of a missing key is refused");
+
+        // Put is an upsert.
+        let mut b = Batch::new();
+        b.put(ROUNDS, round(1, "renamed", "reviews"));
+        b.put(ROUNDS, round(2, "second", "takes"));
+        check(&mut t, s.commit(&b).is_ok(), "  put replaces one record and adds another");
+        check(
+            &mut t,
+            s.state().get(ROUNDS, id(1).as_slice()) == Ok(Some(round(1, "renamed", "reviews"))) && count(&s, ROUNDS) == 2,
+            "  and both are visible",
+        );
+
+        // Types.
+        let mut wrong: Vec<Value> = Vec::new();
+        wrong.push(Value::Int(3));
+        wrong.push(Value::Int(5));
+        wrong.push(text("takes"));
+        wrong.push(real(1.5));
+        let mut b = Batch::new();
+        b.insert(ROUNDS, wrong);
+        check(&mut t, commit_is(&mut s, &b, StoreError::WrongType), "  an Int in a Text column is refused");
+        let mut short: Vec<Value> = round(3, "x", "takes");
+        let _ = short.pop();
+        let mut b = Batch::new();
+        b.insert(ROUNDS, short);
+        check(&mut t, commit_is(&mut s, &b, StoreError::WrongArity), "  a record with a missing field is refused");
+        let mut nulled: Vec<Value> = Vec::new();
+        nulled.push(Value::Int(3));
+        nulled.push(text("x"));
+        nulled.push(Value::Null);
+        nulled.push(real(1.5));
+        let mut b = Batch::new();
+        b.insert(ROUNDS, nulled);
+        check(&mut t, commit_is(&mut s, &b, StoreError::NullNotAllowed), "  Null in a non-null column is refused");
+        let mut b = Batch::new();
+        b.insert(9, round(3, "x", "takes"));
+        check(&mut t, commit_is(&mut s, &b, StoreError::NoSuchTable), "  an unknown table is refused");
+        check(
+            &mut t,
+            match s.state().lookup(POSTS, 3, &text("x")) {
+                Err(StoreError::NoSuchIndex) => true,
+                _ => false,
+            },
+            "  a lookup on an unindexed column is refused, not silently scanned",
+        );
+
+        // Composite keys sort component by component.
+        let mut b = Batch::new();
+        b.insert(JOBS, job(2, "bob", "take", "done"));
+        b.insert(JOBS, job(1, "carol", "take", "done"));
+        b.insert(JOBS, job(1, "alice", "review", "done"));
+        b.insert(JOBS, job(-5, "zed", "take", "done"));
+        check(&mut t, s.commit(&b).is_ok(), "  composite keys");
+        let mut k: Vec<Value> = Vec::new();
+        k.push(Value::Int(1));
+        k.push(text("alice"));
+        k.push(text("review"));
+        check(&mut t, has(&s, JOBS, key(&k).as_slice()), "  a composite key is found by its parts");
+        let mut dup = Batch::new();
+        dup.insert(JOBS, job(1, "alice", "review", "again"));
+        check(&mut t, commit_is(&mut s, &dup, StoreError::DuplicateKey), "  and enforces uniqueness of the whole tuple");
+        let from: Vec<u8> = Vec::new();
+        let all = match s.state().scan(JOBS, from.as_slice(), 10) {
+            Ok(r) => ids(&r),
+            Err(_) => Vec::new(),
+        };
+        check(&mut t, all == list(&[-5, 1, 1, 2]), "  a scan is in key order, negatives first");
+    }
+
+    // ---- secondary indexes -------------------------------------------------
+    println!("\nsecondary indexes");
+    {
+        let dir = fresh(base.as_str(), "index");
+        let (mut s, _r) = match open(dir.as_str()) {
+            Ok(x) => x,
+            Err(_) => return ExitCode::FAILURE,
+        };
+        let mut b = Batch::new();
+        b.insert(POSTS, post(1, 10, "a", "x"));
+        b.insert(POSTS, post(2, 20, "a", "x"));
+        b.insert(POSTS, post(3, 10, "b", "x"));
+        b.insert(POSTS, post(4, 10, "c", "x"));
+        let _ = s.commit(&b);
+        check(&mut t, ids(&rows_by(&s, POSTS, 1, &Value::Int(10))) == list(&[1, 3, 4]), "  lookup by value returns every match, in key order");
+        let mut b = Batch::new();
+        b.update(POSTS, post(3, 20, "b", "moved"));
+        b.delete(POSTS, id(4));
+        let _ = s.commit(&b);
+        check(&mut t, ids(&rows_by(&s, POSTS, 1, &Value::Int(10))) == list(&[1]), "  an update moves the entry and a delete removes it");
+        check(&mut t, ids(&rows_by(&s, POSTS, 1, &Value::Int(20))) == list(&[2, 3]), "  and the new value finds the moved record");
+
+        let mut b = Batch::new();
+        b.insert(TOKENS, token("alice", text("h1")));
+        b.insert(TOKENS, token("bob", Value::Null));
+        b.insert(TOKENS, token("carol", Value::Null));
+        check(&mut t, s.commit(&b).is_ok(), "  a unique column admits several Nulls");
+        let mut b = Batch::new();
+        b.insert(TOKENS, token("dave", text("h1")));
+        check(&mut t, commit_is(&mut s, &b, StoreError::UniqueViolation), "  and refuses a second copy of a value");
+        let mut b = Batch::new();
+        b.put(TOKENS, token("alice", text("h1")));
+        check(&mut t, s.commit(&b).is_ok(), "  rewriting a record with its own unique value is allowed");
+        let mut b = Batch::new();
+        b.delete(TOKENS, key1(&text("alice")));
+        b.insert(TOKENS, token("dave", text("h1")));
+        check(&mut t, s.commit(&b).is_ok(), "  a value freed earlier in the same batch can be taken");
+        check(&mut t, rows_by(&s, TOKENS, 1, &text("h1")).len() == 1, "  and the index holds exactly one entry for it");
+    }
+
+    // ---- atomic batches across tables ------------------------------------
+    println!("\nbatches");
+    {
+        let dir = fresh(base.as_str(), "batch");
+        let (mut s, _r) = match open(dir.as_str()) {
+            Ok(x) => x,
+            Err(_) => return ExitCode::FAILURE,
+        };
+        let mut b = Batch::new();
+        b.insert(ROUNDS, round(1, "r", "takes"));
+        b.insert(POSTS, post(1, 1, "a", "take"));
+        b.insert(JOBS, job(1, "a", "take", "queued"));
+        check(&mut t, s.commit(&b).is_ok(), "  a batch spanning three tables commits");
+        check(
+            &mut t,
+            count(&s, ROUNDS) == 1 && count(&s, POSTS) == 1 && count(&s, JOBS) == 1,
+            "  and every table sees its write",
+        );
+
+        let before = s.log_bytes();
+        let mut b = Batch::new();
+        b.insert(ROUNDS, round(2, "r2", "takes"));
+        b.insert(POSTS, post(2, 2, "a", "take"));
+        b.update(POSTS, post(1, 3, "a", "edited"));
+        b.insert(POSTS, post(1, 9, "dup", "dup"));
+        check(&mut t, commit_is(&mut s, &b, StoreError::DuplicateKey), "  a batch whose last op fails is refused");
+        check(
+            &mut t,
+            !has(&s, ROUNDS, id(2).as_slice())
+                && !has(&s, POSTS, id(2).as_slice())
+                && s.state().get(POSTS, id(1).as_slice()) == Ok(Some(post(1, 1, "a", "take"))),
+            "  and none of its earlier ops is visible, in any table",
+        );
+        check(
+            &mut t,
+            rows_by(&s, POSTS, 1, &Value::Int(3)).len() == 0 && ids(&rows_by(&s, POSTS, 1, &Value::Int(1))) == list(&[1]),
+            "  and the indexes are rolled back too",
+        );
+        check(&mut t, s.log_bytes() == before, "  and the log is unchanged");
+
+        let mut b = Batch::new();
+        b.insert(ROUNDS, round(5, "r5", "takes"));
+        b.update(ROUNDS, round(5, "r5", "reviews"));
+        check(&mut t, s.commit(&b).is_ok(), "  later ops in a batch see earlier ones");
+        check(&mut t, s.state().get(ROUNDS, id(5).as_slice()) == Ok(Some(round(5, "r5", "reviews"))), "  and the last write wins");
+
+        check(&mut t, s.state().next_id(ROUNDS) == Ok(Some(6)), "  next_id is one past the largest key");
+        let mut b = Batch::new();
+        b.delete(ROUNDS, id(5));
+        let _ = s.commit(&b);
+        check(&mut t, s.state().next_id(ROUNDS) == Ok(Some(6)), "  and does not go back when that record is deleted");
+    }
+
+    // ---- crash simulation ------------------------------------------------
+    println!("\ncrash simulation");
+    let log_name = "store.log";
+    {
+        // Torn tail mid-record.
+        let dir = fresh(base.as_str(), "torn");
+        let log = join(dir.as_str(), log_name);
+        let mut first_end: usize = 0;
+        {
+            let (mut s, _r) = match open(dir.as_str()) {
+                Ok(x) => x,
+                Err(_) => return ExitCode::FAILURE,
+            };
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(1, "kept", "takes"));
+            let _ = s.commit(&b);
+            first_end = s.log_bytes();
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(2, "lost", "takes"));
+            let _ = s.commit(&b);
+        }
+        cut(log.as_str(), first_end.saturating_add(11));
+        match open(dir.as_str()) {
+            Ok((mut s, r)) => {
+                check(&mut t, has(&s, ROUNDS, id(1).as_slice()), "  a cut mid-record keeps every earlier batch");
+                check(&mut t, !has(&s, ROUNDS, id(2).as_slice()), "  and drops the torn one");
+                check(&mut t, r.torn_bytes == 11 && r.batches == 1, "  and reports how many bytes were torn");
+                check(&mut t, file_len(log.as_str()) == first_end, "  and cuts the log back to the last whole record");
+                let mut b = Batch::new();
+                b.insert(ROUNDS, round(3, "after", "takes"));
+                let _ = s.commit(&b);
+            }
+            Err(_) => check(&mut t, false, "  a torn tail opens"),
+        }
+        match open(dir.as_str()) {
+            Ok((s, r)) => check(
+                &mut t,
+                has(&s, ROUNDS, id(3).as_slice()) && r.torn_bytes == 0,
+                "  so a write after recovery is read back, not lost behind the torn frame",
+            ),
+            Err(_) => check(&mut t, false, "  reopen after repair"),
+        }
+    }
+    {
+        // Torn tail mid-batch: all or nothing.
+        let dir = fresh(base.as_str(), "torn-batch");
+        let log = join(dir.as_str(), log_name);
+        let mut first_end: usize = 0;
+        let mut whole: usize = 0;
+        {
+            let (mut s, _r) = match open(dir.as_str()) {
+                Ok(x) => x,
+                Err(_) => return ExitCode::FAILURE,
+            };
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(1, "before", "takes"));
+            let _ = s.commit(&b);
+            first_end = s.log_bytes();
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(2, "r", "takes"));
+            b.insert(POSTS, post(7, 2, "a", "p"));
+            b.insert(JOBS, job(2, "a", "take", "queued"));
+            b.update(ROUNDS, round(1, "changed", "decision"));
+            let _ = s.commit(&b);
+            whole = s.log_bytes();
+        }
+        // Every cut point inside the second batch's record.
+        let mut all_or_nothing = true;
+        let mut at = first_end.saturating_add(1);
+        while at < whole {
+            let copy_dir = fresh(base.as_str(), "torn-batch-copy");
+            copy(log.as_str(), join(copy_dir.as_str(), log_name).as_str());
+            cut(join(copy_dir.as_str(), log_name).as_str(), at);
+            match open(copy_dir.as_str()) {
+                Ok((s, _r)) => {
+                    let none = !has(&s, ROUNDS, id(2).as_slice())
+                        && !has(&s, POSTS, id(7).as_slice())
+                        && count(&s, JOBS) == 0
+                        && s.state().get(ROUNDS, id(1).as_slice()) == Ok(Some(round(1, "before", "takes")));
+                    if !none {
+                        all_or_nothing = false;
+                    }
+                }
+                Err(_) => all_or_nothing = false,
+            }
+            at = at.saturating_add(1);
+        }
+        check(
+            &mut t,
+            all_or_nothing,
+            "  a cut at every byte inside a four-op, three-table batch leaves none of it",
+        );
+        match open(dir.as_str()) {
+            Ok((s, _r)) => check(
+                &mut t,
+                has(&s, ROUNDS, id(2).as_slice())
+                    && has(&s, POSTS, id(7).as_slice())
+                    && count(&s, JOBS) == 1
+                    && s.state().get(ROUNDS, id(1).as_slice()) == Ok(Some(round(1, "changed", "decision"))),
+                "  and the uncut log has all of it",
+            ),
+            Err(_) => check(&mut t, false, "  the uncut log opens"),
+        }
+    }
+    {
+        // Corruption is not a torn tail.
+        let dir = fresh(base.as_str(), "rot");
+        let log = join(dir.as_str(), log_name);
+        {
+            let (mut s, _r) = match open(dir.as_str()) {
+                Ok(x) => x,
+                Err(_) => return ExitCode::FAILURE,
+            };
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(1, "a", "takes"));
+            let _ = s.commit(&b);
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(2, "b", "takes"));
+            let _ = s.commit(&b);
+        }
+        let len = file_len(log.as_str());
+        rot(log.as_str(), 20);
+        {
+            // Scoped, so that a wrongly successful open releases its lock.
+            let r = open(dir.as_str());
+            check(&mut t, is_err(&r, StoreError::Corrupt), "  a flipped bit in a whole record is Corrupt, not a torn tail");
+        }
+        check(&mut t, file_len(log.as_str()) == len, "  and the log is left exactly as found, for an operator");
+        rot(log.as_str(), 20);
+        let r = open(dir.as_str());
+        check(&mut t, match r {
+            Ok((s, rep)) => count(&s, ROUNDS) == 2 && rep.torn_bytes == 0,
+            Err(_) => false,
+        }, "  (and flipping it back opens cleanly)");
+
+        // A record that passes its checksum but is not a batch.
+        let dir = fresh(base.as_str(), "garbage");
+        let _ = rattle_journal::append(join(dir.as_str(), log_name).as_str(), "not a batch".as_bytes());
+        check(&mut t, is_err(&open(dir.as_str()), StoreError::Undecodable), "  a checksum-valid record that is not a batch is refused");
+    }
+
+    // ---- recovery and checkpoints ------------------------------------------
+    println!("\nrecovery and checkpoints");
+    {
+        let dir = fresh(base.as_str(), "recover");
+        {
+            let (mut s, _r) = match open(dir.as_str()) {
+                Ok(x) => x,
+                Err(_) => return ExitCode::FAILURE,
+            };
+            let mut b = Batch::new();
+            b.insert(POSTS, post(1, 10, "a", "x"));
+            b.insert(POSTS, post(2, 20, "a", "x"));
+            b.insert(POSTS, post(3, 10, "a", "x"));
+            let _ = s.commit(&b);
+            let mut b = Batch::new();
+            b.update(POSTS, post(2, 10, "a", "moved"));
+            b.delete(POSTS, id(1));
+            let _ = s.commit(&b);
+        }
+        match open(dir.as_str()) {
+            Ok((s, r)) => {
+                check(&mut t, r.batches == 2, "  reopen replays every batch");
+                check(
+                    &mut t,
+                    ids(&rows_by(&s, POSTS, 1, &Value::Int(10))) == list(&[2, 3])
+                        && ids(&rows_by(&s, POSTS, 1, &Value::Int(20))).len() == 0,
+                    "  and the index is rebuilt to match, moves and deletes included",
+                );
+            }
+            Err(_) => check(&mut t, false, "  reopen"),
+        }
+    }
+    {
+        let dir = fresh(base.as_str(), "checkpoint");
+        let log = join(dir.as_str(), log_name);
+        let saved = join(dir.as_str(), "saved.log");
+        {
+            let (mut s, _r) = match open(dir.as_str()) {
+                Ok(x) => x,
+                Err(_) => return ExitCode::FAILURE,
+            };
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(1, "one", "takes"));
+            b.insert(ROUNDS, round(7, "seven", "done"));
+            b.insert(POSTS, post(1, 7, "a", "x"));
+            b.insert(TOKENS, token("alice", text("h1")));
+            let _ = s.commit(&b);
+            let mut b = Batch::new();
+            b.delete(ROUNDS, id(7));
+            let _ = s.commit(&b);
+            copy(log.as_str(), saved.as_str());
+            check(&mut t, s.checkpoint().is_ok(), "  checkpoint");
+            check(&mut t, s.log_bytes() == 0 && file_len(log.as_str()) == 0, "  empties the log");
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(2, "two", "takes"));
+            let _ = s.commit(&b);
+        }
+        match open(dir.as_str()) {
+            Ok((s, r)) => {
+                check(&mut t, r.snapshot_rows == 3 && r.batches == 1, "  reopen loads the snapshot, then the log after it");
+                check(
+                    &mut t,
+                    has(&s, ROUNDS, id(1).as_slice()) && has(&s, ROUNDS, id(2).as_slice()) && !has(&s, ROUNDS, id(7).as_slice()),
+                    "  and holds exactly the records written",
+                );
+                check(&mut t, s.state().next_id(ROUNDS) == Ok(Some(8)), "  and next_id survives, so a deleted id is never reissued");
+                check(&mut t, rows_by(&s, TOKENS, 1, &text("h1")).len() == 1 && ids(&rows_by(&s, POSTS, 1, &Value::Int(7))) == list(&[1]), "  and indexes are rebuilt from the snapshot");
+            }
+            Err(_) => check(&mut t, false, "  reopen after checkpoint"),
+        }
+        // The crash window: snapshot written, log not yet emptied. Put the
+        // pre-checkpoint log back and replay it over the snapshot.
+        copy(saved.as_str(), log.as_str());
+        match open(dir.as_str()) {
+            Ok((s, r)) => check(
+                &mut t,
+                r.batches == 2
+                    && count(&s, ROUNDS) == 1
+                    && has(&s, ROUNDS, id(1).as_slice())
+                    && rows_by(&s, TOKENS, 1, &text("h1")).len() == 1,
+                "  a crash between snapshot and truncate replays harmlessly: effects are idempotent",
+            ),
+            Err(_) => check(&mut t, false, "  a crash between snapshot and truncate replays harmlessly"),
+        }
+        let snap = join(dir.as_str(), "store.snap");
+        let snap_len = file_len(snap.as_str());
+        cut(snap.as_str(), snap_len.saturating_sub(3));
+        check(&mut t, is_err(&open(dir.as_str()), StoreError::Undecodable), "  a snapshot missing its end is refused, never half-loaded");
+    }
+    {
+        let dir = fresh(base.as_str(), "schema");
+        {
+            let (mut s, _r) = match open(dir.as_str()) {
+                Ok(x) => x,
+                Err(_) => return ExitCode::FAILURE,
+            };
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(1, "one", "takes"));
+            let _ = s.commit(&b);
+            let _ = s.checkpoint();
+        }
+        let mut other = schema();
+        let _ = other.pop();
+        check(
+            &mut t,
+            match Store::open(dir.as_str(), other) {
+                Err(StoreError::SchemaMismatch) => true,
+                _ => false,
+            },
+            "  a snapshot opened under a different schema is refused",
+        );
+        let mut bad = schema();
+        match bad.first_mut() {
+            Some(d) => d.key = Vec::new(),
+            None => {}
+        }
+        check(
+            &mut t,
+            match Store::open(dir.as_str(), bad) {
+                Err(StoreError::BadSchema) => true,
+                _ => false,
+            },
+            "  a schema with no key is refused before anything is read",
+        );
+    }
+
+    // ---- one writer --------------------------------------------------------
+    println!("\none writer");
+    {
+        let dir = fresh(base.as_str(), "lock");
+        match open(dir.as_str()) {
+            Ok((s, _r)) => {
+                {
+                    let second = open(dir.as_str());
+                    check(&mut t, is_err(&second, StoreError::Locked), "  a second open of a held directory is refused, not left waiting");
+                }
+                let _held = s;
+            }
+            Err(_) => check(&mut t, false, "  first open"),
+        }
+        check(&mut t, open(dir.as_str()).is_ok(), "  and succeeds once the first store is dropped");
+    }
+
+    if t.fails == 0 {
+        println!("\nPASS --- {} cases, every one behaved as expected.", t.passes);
+        ExitCode::SUCCESS
+    } else {
+        println!("\nFAILED --- {} of {} cases.", t.fails, t.fails.saturating_add(t.passes));
+        ExitCode::FAILURE
+    }
+}

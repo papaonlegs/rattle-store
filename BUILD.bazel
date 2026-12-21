@@ -1,0 +1,9 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "rattle_store",
+    deps = [
+        "@rattle//library/std",
+        "@rattle_journal//:rattle_journal",
+    ],
+)

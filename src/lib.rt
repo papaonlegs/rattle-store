@@ -1,0 +1,1678 @@
+//! A durable, typed record store for Rattle, built on `rattle-journal`.
+//!
+//! Tables of records keyed by a primary key, secondary indexes on single
+//! fields, atomic batches that span tables, recovery from the journal on open,
+//! and checkpointing. There is deliberately no query language: a caller asks
+//! for a record by key, for the records whose indexed field has a value, or for
+//! a range of keys, and composes anything else in its own code.
+//!
+//! ## Where the proof stops
+//!
+//! Everything that makes a judgement is in the pure half of this file and is
+//! `#[total]`: it terminates and cannot panic, overflow, index out of bounds or
+//! make an unchecked cast, on any input. That covers value and key encoding,
+//! batch and snapshot framing and parsing, schema and type checking, primary
+//! key and uniqueness checks, index maintenance, rollback of a refused batch,
+//! replay of the log, and the decision of what to do with each way a log can
+//! end. Parsing in particular runs on bytes that a crash or a disk may have
+//! damaged, so "cannot panic on any input" is the property worth having there.
+//!
+//! The IO half, `Store`, cannot be total: Rattle's `#[total]` excludes IO
+//! because a syscall may block. Its functions are `#[unconfined]` and
+//! `#[partial]`, and their crash safety rests on the kernel honouring fsync and
+//! on `rattle-journal`'s recipe. Nothing here is a crash-consistency theorem;
+//! it is tested by simulating crashes, which is a different and weaker thing.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+use core::cmp::Ordering;
+use std::fs;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
+use std::string::String;
+use std::vec::Vec;
+
+use rattle_journal::{
+    HEADER_LEN, MAX_RECORD, Recovered, Stopped, append, checkpoint, frame_all, read_log,
+    truncate_to,
+};
+
+// ===========================================================================
+// Values and schema
+// ===========================================================================
+
+/// A field value.
+///
+/// `Real` holds the IEEE-754 bits of an `f64` rather than the float itself, so
+/// that equality, ordering and hashing never meet a NaN; `real` and `as_real`
+/// convert. `Text` is UTF-8 by convention and is not checked; `Bytes` is opaque.
+/// The two are distinct types, so a `Text` column refuses `Bytes`.
+#[derive(Drop, Clone, PartialEq, Eq, Debug)]
+pub enum Value {
+    Null,
+    Int(i64),
+    Real(u64),
+    Text(Vec<u8>),
+    Bytes(Vec<u8>),
+}
+
+/// The type a column holds. Whether it may be `Null` is separate, in `Column`.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Int,
+    Real,
+    Text,
+    Bytes,
+}
+
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Column {
+    pub kind: Kind,
+    pub nullable: bool,
+}
+
+/// A secondary index on one column. `unique` refuses a second record with the
+/// same non-null value in that column; like SQL, any number of records may hold
+/// `Null` in a unique column.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IndexDef {
+    pub column: usize,
+    pub unique: bool,
+}
+
+/// One table's shape. `key` lists the columns that form the primary key, in
+/// order, so a composite key such as `(round_id, agent, kind)` is three
+/// columns. Tables are named by their position in the schema vector.
+#[derive(Drop, Clone, PartialEq, Eq, Debug)]
+pub struct TableDef {
+    pub columns: Vec<Column>,
+    pub key: Vec<usize>,
+    pub indexes: Vec<IndexDef>,
+}
+
+/// A record and its encoded primary key.
+#[derive(Drop, Clone, PartialEq, Eq, Debug)]
+pub struct Row {
+    pub key: Vec<u8>,
+    pub fields: Vec<Value>,
+}
+
+/// One write in a batch.
+#[derive(Drop, Clone, PartialEq, Eq, Debug)]
+pub enum Op {
+    /// Add a record; refused with `DuplicateKey` if its key is present.
+    Insert(usize, Vec<Value>),
+    /// Add or replace a record.
+    Put(usize, Vec<Value>),
+    /// Replace a record; refused with `MissingKey` if its key is absent.
+    Update(usize, Vec<Value>),
+    /// Remove a record by encoded key; refused with `MissingKey` if absent.
+    Delete(usize, Vec<u8>),
+}
+
+/// Several writes that land together or not at all, possibly across tables.
+#[derive(Drop, Clone, PartialEq, Eq, Debug)]
+pub struct Batch {
+    pub ops: Vec<Op>,
+}
+
+impl Batch {
+    #[total]
+    pub fn new() -> Batch {
+        Batch { ops: Vec::new() }
+    }
+
+    #[total]
+    pub fn insert(&mut self, table: usize, fields: Vec<Value>) {
+        self.ops.push(Op::Insert(table, fields));
+    }
+
+    #[total]
+    pub fn put(&mut self, table: usize, fields: Vec<Value>) {
+        self.ops.push(Op::Put(table, fields));
+    }
+
+    #[total]
+    pub fn update(&mut self, table: usize, fields: Vec<Value>) {
+        self.ops.push(Op::Update(table, fields));
+    }
+
+    #[total]
+    pub fn delete(&mut self, table: usize, key: Vec<u8>) {
+        self.ops.push(Op::Delete(table, key));
+    }
+}
+
+/// Why a store refused something.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StoreError {
+    /// A table number past the end of the schema.
+    NoSuchTable,
+    /// An index lookup on a column that has no index.
+    NoSuchIndex,
+    /// A record with the wrong number of fields for its table.
+    WrongArity,
+    /// A field whose value is not of its column's kind.
+    WrongType,
+    /// `Null` in a column that is not nullable.
+    NullNotAllowed,
+    /// `Insert` of a key that is present.
+    DuplicateKey,
+    /// `Update` or `Delete` of a key that is absent.
+    MissingKey,
+    /// A second record with the same value in a unique column.
+    UniqueViolation,
+    /// A batch or record past `rattle_journal::MAX_RECORD` once encoded.
+    TooLarge,
+    /// A schema with no key columns, a column number out of range, or too
+    /// many tables or columns.
+    BadSchema,
+    /// The snapshot or log on disk was written under a different schema.
+    SchemaMismatch,
+    /// The log holds a complete record whose checksum fails, or a length past
+    /// the maximum. Not an expected crash state: the store refuses to open
+    /// rather than discard what follows.
+    Corrupt,
+    /// A checksum-valid record that does not parse, or a snapshot that is not
+    /// whole. As alarming as `Corrupt`.
+    Undecodable,
+    /// A system call failed.
+    Io(io::ErrorKind),
+    /// An earlier IO failure left the on-disk length unknown; reopen the store.
+    Poisoned,
+    /// Another `Store` holds this directory open.
+    Locked,
+}
+
+/// Wider limits than any real schema, so that table and column numbers always
+/// fit the four bytes the log gives them.
+pub const MAX_TABLES: usize = 65536;
+pub const MAX_COLUMNS: usize = 65536;
+
+/// Build a column.
+#[total]
+pub fn column(kind: Kind, nullable: bool) -> Column {
+    Column { kind: kind, nullable: nullable }
+}
+
+/// A `Real` from a float.
+#[total]
+pub fn real(x: f64) -> Value {
+    Value::Real(x.to_bits())
+}
+
+/// A `Text` from a string.
+#[total]
+pub fn text(s: &str) -> Value {
+    Value::Text(copy_bytes(s.as_bytes()))
+}
+
+#[total]
+fn copy_bytes(b: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b);
+    out
+}
+
+/// Check a schema once, at open, so that everything after may rely on key and
+/// index columns being in range.
+#[total]
+pub fn check_schema(schema: &Vec<TableDef>) -> Result<(), StoreError> {
+    if schema.len() > MAX_TABLES {
+        return Err(StoreError::BadSchema);
+    }
+    for def in schema.iter() {
+        let n = def.columns.len();
+        if n > MAX_COLUMNS || def.key.len() == 0 || def.key.len() > n {
+            return Err(StoreError::BadSchema);
+        }
+        for &k in def.key.iter() {
+            if k >= n {
+                return Err(StoreError::BadSchema);
+            }
+        }
+        for ix in def.indexes.iter() {
+            if ix.column >= n {
+                return Err(StoreError::BadSchema);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check a record against its table: arity, kinds, and nullability.
+#[total]
+pub fn check_record(def: &TableDef, fields: &Vec<Value>) -> Result<(), StoreError> {
+    if fields.len() != def.columns.len() {
+        return Err(StoreError::WrongArity);
+    }
+    let mut i: usize = 0;
+    while i < fields.len() {
+        if i < def.columns.len() {
+            let col = def.columns[i];
+            let ok = match &fields[i] {
+                Value::Null => {
+                    if !col.nullable {
+                        return Err(StoreError::NullNotAllowed);
+                    }
+                    true
+                }
+                Value::Int(_) => col.kind == Kind::Int,
+                Value::Real(_) => col.kind == Kind::Real,
+                Value::Text(_) => col.kind == Kind::Text,
+                Value::Bytes(_) => col.kind == Kind::Bytes,
+            };
+            if !ok {
+                return Err(StoreError::WrongType);
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// Key encoding
+//
+// Keys and index values are compared as plain byte strings, so the encoding
+// must preserve order: for values of one kind, `a < b` exactly when
+// `encode(a) < encode(b)` bytewise, and a composite key must compare
+// component by component. A tag byte separates kinds; integers are offset so
+// that negatives sort first; floats get the usual sign trick; and byte strings
+// are escaped and terminated so that no encoding is a prefix of another.
+// ===========================================================================
+
+const TAG_NULL: u8 = 0;
+const TAG_INT: u8 = 1;
+const TAG_REAL: u8 = 2;
+const TAG_TEXT: u8 = 3;
+const TAG_BYTES: u8 = 4;
+
+const SIGN: u64 = 0x8000_0000_0000_0000;
+
+/// `x + 2^63`, as an unsigned number: order-preserving and invertible.
+#[total]
+fn offset_i64(x: i64) -> u64 {
+    if x < 0 {
+        ((x + i64::MAX) + 1) as u64
+    } else {
+        (x as u64) + SIGN
+    }
+}
+
+#[total]
+fn unoffset_i64(u: u64) -> i64 {
+    if u >= SIGN {
+        (u - SIGN) as i64
+    } else {
+        (u as i64) - i64::MAX - 1
+    }
+}
+
+/// Float bits reordered so that unsigned comparison matches numeric order
+/// (negative floats reversed, positive ones lifted above them).
+#[total]
+fn order_f64_bits(bits: u64) -> u64 {
+    if bits >= SIGN {
+        !bits
+    } else {
+        bits + SIGN
+    }
+}
+
+#[total]
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 24) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push((v & 0xff) as u8);
+}
+
+#[total]
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    push_u32(out, ((v >> 32) & 0xffff_ffff) as u32);
+    push_u32(out, (v & 0xffff_ffff) as u32);
+}
+
+/// Bytes escaped so that the result is prefix-free and order-preserving:
+/// `0x00` becomes `0x00 0xff`, and the end is `0x00 0x00`.
+#[total]
+fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes.iter() {
+        out.push(b);
+        if b == 0 {
+            out.push(0xff);
+        }
+    }
+    out.push(0);
+    out.push(0);
+}
+
+/// Append the order-preserving encoding of one value.
+#[total]
+pub fn encode_key_part(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Null => out.push(TAG_NULL),
+        Value::Int(n) => {
+            out.push(TAG_INT);
+            push_u64(out, offset_i64(*n));
+        }
+        Value::Real(bits) => {
+            out.push(TAG_REAL);
+            push_u64(out, order_f64_bits(*bits));
+        }
+        Value::Text(t) => {
+            out.push(TAG_TEXT);
+            push_escaped(out, t.as_slice());
+        }
+        Value::Bytes(b) => {
+            out.push(TAG_BYTES);
+            push_escaped(out, b.as_slice());
+        }
+    }
+}
+
+/// The encoded key for a list of key values, in key-column order. This is
+/// what `get` and `Delete` take: `key(&vec![Value::Int(7)])`.
+#[total]
+pub fn key(parts: &Vec<Value>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for v in parts.iter() {
+        encode_key_part(&mut out, v);
+    }
+    out
+}
+
+/// The encoded key of a single value.
+#[total]
+pub fn key1(v: &Value) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    encode_key_part(&mut out, v);
+    out
+}
+
+/// The primary key of a record. Columns out of range read as `Null`, which
+/// cannot happen once `check_schema` has passed.
+#[total]
+pub fn record_key(def: &TableDef, fields: &Vec<Value>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for &c in def.key.iter() {
+        if c < fields.len() {
+            encode_key_part(&mut out, &fields[c]);
+        } else {
+            encode_key_part(&mut out, &Value::Null);
+        }
+    }
+    out
+}
+
+#[total]
+fn field_key(fields: &Vec<Value>, c: usize) -> Vec<u8> {
+    if c < fields.len() {
+        key1(&fields[c])
+    } else {
+        key1(&Value::Null)
+    }
+}
+
+#[total]
+fn field_is_null(fields: &Vec<Value>, c: usize) -> bool {
+    if c < fields.len() {
+        match &fields[c] {
+            Value::Null => true,
+            _ => false,
+        }
+    } else {
+        true
+    }
+}
+
+// ===========================================================================
+// In-memory state
+//
+// A table is a vector of rows sorted by encoded key; an index is a vector of
+// (encoded value, key) entries sorted by both. Both are searched by halving.
+// Writes shift the vector, which is a memmove: fine for tens of thousands of
+// rows, and the place to change if this ever needs to hold millions.
+// ===========================================================================
+
+#[derive(Drop, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Entry {
+    value: Vec<u8>,
+    key: Vec<u8>,
+}
+
+#[derive(Drop, Clone)]
+struct Index {
+    column: usize,
+    unique: bool,
+    entries: Vec<Entry>,
+}
+
+#[derive(Drop, Clone)]
+struct Table {
+    rows: Vec<Row>,
+    indexes: Vec<Index>,
+    /// The largest integer key ever written, for single-integer-key tables;
+    /// `next_id` hands out one past it, so ids are never reused (SQLite's
+    /// AUTOINCREMENT, not its ROWID).
+    seq: i64,
+}
+
+/// The whole in-memory state: every table, its rows and its indexes.
+#[derive(Drop, Clone)]
+pub struct State {
+    schema: Vec<TableDef>,
+    tables: Vec<Table>,
+}
+
+/// First position whose key is not less than `k`.
+#[total]
+fn row_lower_bound(rows: &Vec<Row>, k: &[u8]) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = rows.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if rows[mid].key.as_slice() < k {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[total]
+fn row_find(rows: &Vec<Row>, k: &[u8]) -> Option<usize> {
+    let at = row_lower_bound(rows, k);
+    if at < rows.len() {
+        if rows[at].key.as_slice() == k {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// First position whose entry is not less than `(value, key)`.
+#[total]
+fn entry_lower_bound(entries: &Vec<Entry>, value: &[u8], k: &[u8]) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let less = match entries[mid].value.as_slice().cmp(value) {
+            Ordering::Less => true,
+            Ordering::Greater => false,
+            Ordering::Equal => entries[mid].key.as_slice() < k,
+        };
+        if less {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// First position whose value is not less than `value`, whatever its key.
+#[total]
+fn value_lower_bound(entries: &Vec<Entry>, value: &[u8]) -> usize {
+    let mut lo: usize = 0;
+    let mut hi: usize = entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if entries[mid].value.as_slice() < value {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+#[total]
+fn index_remove(ix: &mut Index, value: Vec<u8>, k: &[u8]) {
+    let at = entry_lower_bound(&ix.entries, value.as_slice(), k);
+    if at < ix.entries.len() {
+        if ix.entries[at].value == value && ix.entries[at].key.as_slice() == k {
+            let _gone = ix.entries.remove(at);
+        }
+    }
+}
+
+#[total]
+fn index_add(ix: &mut Index, value: Vec<u8>, k: &[u8]) {
+    let at = entry_lower_bound(&ix.entries, value.as_slice(), k);
+    if at < ix.entries.len() {
+        if ix.entries[at].value == value && ix.entries[at].key.as_slice() == k {
+            return;
+        }
+    }
+    let entry = Entry { value: value, key: copy_bytes(k) };
+    if at <= ix.entries.len() {
+        ix.entries.insert(at, entry);
+    } else {
+        ix.entries.push(entry);
+    }
+}
+
+/// Set or clear one record, keeping every index in step, and return what was
+/// there. No checks: this is the primitive that commit, rollback and replay
+/// share, and the checks belong to commit.
+#[total]
+fn raw_set(table: &mut Table, k: &[u8], new: Option<Vec<Value>>) -> Option<Vec<Value>> {
+    let at = row_lower_bound(&table.rows, k);
+    let mut old: Option<Vec<Value>> = None;
+    if at < table.rows.len() {
+        if table.rows[at].key.as_slice() == k {
+            let gone = table.rows.remove(at);
+            old = Some(gone.fields);
+        }
+    }
+    let count = table.indexes.len();
+    let mut i: usize = 0;
+    while i < count {
+        if i < table.indexes.len() {
+            let c = table.indexes[i].column;
+            match &old {
+                Some(of) => index_remove(&mut table.indexes[i], field_key(of, c), k),
+                None => {}
+            }
+            match &new {
+                Some(nf) => index_add(&mut table.indexes[i], field_key(nf, c), k),
+                None => {}
+            }
+        }
+        i += 1;
+    }
+    match new {
+        Some(nf) => {
+            let row = Row { key: copy_bytes(k), fields: nf };
+            if at <= table.rows.len() {
+                table.rows.insert(at, row);
+            } else {
+                table.rows.push(row);
+            }
+        }
+        None => {}
+    }
+    old
+}
+
+/// Raise a table's sequence to an integer primary key, if it has exactly one
+/// key column and that column holds an integer.
+#[total]
+fn bump_seq(def: &TableDef, table: &mut Table, fields: &Vec<Value>) {
+    if def.key.len() == 1 {
+        let c = def.key[0];
+        if c < fields.len() {
+            match &fields[c] {
+                Value::Int(n) => {
+                    if *n > table.seq {
+                        table.seq = *n;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[total]
+fn empty_table(def: &TableDef) -> Table {
+    let mut indexes: Vec<Index> = Vec::new();
+    for ix in def.indexes.iter() {
+        indexes.push(Index { column: ix.column, unique: ix.unique, entries: Vec::new() });
+    }
+    Table { rows: Vec::new(), indexes: indexes, seq: 0 }
+}
+
+impl State {
+    /// An empty state for a schema, which must already have passed
+    /// `check_schema`.
+    #[total]
+    pub fn new(schema: &Vec<TableDef>) -> State {
+        let mut tables: Vec<Table> = Vec::new();
+        for def in schema.iter() {
+            tables.push(empty_table(def));
+        }
+        State { schema: schema.clone(), tables: tables }
+    }
+
+    #[total]
+    pub fn schema(&self) -> &Vec<TableDef> {
+        &self.schema
+    }
+
+    /// The record with this encoded key, copied out.
+    #[total]
+    pub fn get(&self, table: usize, k: &[u8]) -> Result<Option<Vec<Value>>, StoreError> {
+        if table >= self.tables.len() {
+            return Err(StoreError::NoSuchTable);
+        }
+        let rows = &self.tables[table].rows;
+        match row_find(rows, k) {
+            Some(at) => {
+                if at < rows.len() {
+                    Ok(Some(rows[at].fields.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Whether a key is present.
+    #[total]
+    pub fn contains(&self, table: usize, k: &[u8]) -> Result<bool, StoreError> {
+        if table >= self.tables.len() {
+            return Err(StoreError::NoSuchTable);
+        }
+        match row_find(&self.tables[table].rows, k) {
+            Some(_) => Ok(true),
+            None => Ok(false),
+        }
+    }
+
+    /// How many records a table holds.
+    #[total]
+    pub fn count(&self, table: usize) -> Result<usize, StoreError> {
+        if table >= self.tables.len() {
+            return Err(StoreError::NoSuchTable);
+        }
+        Ok(self.tables[table].rows.len())
+    }
+
+    /// Up to `limit` records whose key is at least `from`, in key order. An
+    /// empty `from` starts at the beginning; to page, pass the last key seen
+    /// with a zero byte appended.
+    #[total]
+    pub fn scan(&self, table: usize, from: &[u8], limit: usize) -> Result<Vec<Row>, StoreError> {
+        if table >= self.tables.len() {
+            return Err(StoreError::NoSuchTable);
+        }
+        let rows = &self.tables[table].rows;
+        let mut out: Vec<Row> = Vec::new();
+        let mut at = row_lower_bound(rows, from);
+        while at < rows.len() && out.len() < limit {
+            out.push(rows[at].clone());
+            at += 1;
+        }
+        Ok(out)
+    }
+
+    /// Up to `limit` records in descending key order, starting from the last.
+    /// This is `ORDER BY key DESC LIMIT n`.
+    #[total]
+    pub fn scan_back(&self, table: usize, limit: usize) -> Result<Vec<Row>, StoreError> {
+        if table >= self.tables.len() {
+            return Err(StoreError::NoSuchTable);
+        }
+        let rows = &self.tables[table].rows;
+        let mut out: Vec<Row> = Vec::new();
+        let mut left = rows.len();
+        while left > 0 && out.len() < limit {
+            left -= 1;
+            out.push(rows[left].clone());
+        }
+        Ok(out)
+    }
+
+    /// Every record whose `column` equals `value`, in key order, through that
+    /// column's index. Refused with `NoSuchIndex` rather than silently
+    /// scanning, so that a missing index shows up in testing and not as a slow
+    /// production query.
+    #[total]
+    pub fn lookup(&self, table: usize, column: usize, value: &Value) -> Result<Vec<Row>, StoreError> {
+        if table >= self.tables.len() {
+            return Err(StoreError::NoSuchTable);
+        }
+        let t = &self.tables[table];
+        let mut which: Option<usize> = None;
+        let mut i: usize = 0;
+        while i < t.indexes.len() {
+            if t.indexes[i].column == column {
+                which = Some(i);
+                i = t.indexes.len();
+            } else {
+                i += 1;
+            }
+        }
+        let n = match which {
+            Some(n) => n,
+            None => return Err(StoreError::NoSuchIndex),
+        };
+        if n >= t.indexes.len() {
+            return Err(StoreError::NoSuchIndex);
+        }
+        let entries = &t.indexes[n].entries;
+        let want = key1(value);
+        let mut out: Vec<Row> = Vec::new();
+        let mut at = value_lower_bound(entries, want.as_slice());
+        while at < entries.len() {
+            if entries[at].value != want {
+                at = entries.len();
+            } else {
+                match row_find(&t.rows, entries[at].key.as_slice()) {
+                    Some(r) => {
+                        if r < t.rows.len() {
+                            out.push(t.rows[r].clone());
+                        }
+                    }
+                    None => {}
+                }
+                at += 1;
+            }
+        }
+        Ok(out)
+    }
+
+    /// One past the largest integer key ever written to a table, or `None` if
+    /// that would overflow. Meaningful for tables with a single integer key.
+    #[total]
+    pub fn next_id(&self, table: usize) -> Result<Option<i64>, StoreError> {
+        if table >= self.tables.len() {
+            return Err(StoreError::NoSuchTable);
+        }
+        let seq = self.tables[table].seq;
+        if seq < i64::MAX {
+            Ok(Some(seq + 1))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+// ===========================================================================
+// Applying a batch
+//
+// A batch is checked and applied op by op against live state, so that later
+// ops see earlier ones (insert then update in one batch works). Each op
+// records what it overwrote; if any op is refused, the record is played back
+// in reverse and the state is exactly as it was. What is logged is not the
+// ops but their effects, as whole-record sets and removes, because those are
+// idempotent: replaying a log over a snapshot that already contains it
+// changes nothing, which is what makes checkpoint's crash window harmless.
+// ===========================================================================
+
+/// One logged change: a record set to a value, or removed.
+#[derive(Drop, Clone, PartialEq, Eq, Debug)]
+pub enum Effect {
+    Set(usize, Row),
+    Remove(usize, Vec<u8>),
+}
+
+#[derive(Drop, Clone)]
+struct Undo {
+    table: usize,
+    key: Vec<u8>,
+    old: Option<Vec<Value>>,
+}
+
+/// A batch that has been applied in memory but not yet made durable. Commit
+/// either keeps it or hands it back to `revert`.
+#[derive(Drop, Clone)]
+pub struct Applied {
+    pub effects: Vec<Effect>,
+    undo: Vec<Undo>,
+    seqs: Vec<i64>,
+}
+
+/// Whether a unique index already holds this value under a different key.
+#[total]
+fn unique_clash(t: &Table, fields: &Vec<Value>, k: &[u8]) -> bool {
+    let mut n: usize = 0;
+    while n < t.indexes.len() {
+        let ix = &t.indexes[n];
+        if ix.unique && !field_is_null(fields, ix.column) {
+            let want = field_key(fields, ix.column);
+            let mut at = value_lower_bound(&ix.entries, want.as_slice());
+            while at < ix.entries.len() {
+                if ix.entries[at].value != want {
+                    at = ix.entries.len();
+                } else {
+                    if ix.entries[at].key.as_slice() != k {
+                        return true;
+                    }
+                    at += 1;
+                }
+            }
+        }
+        n += 1;
+    }
+    false
+}
+
+#[total]
+fn apply_op(state: &mut State, op: &Op) -> Result<(Effect, Undo), StoreError> {
+    let (t, fields, mode) = match op {
+        Op::Insert(t, f) => (*t, f, 0u8),
+        Op::Put(t, f) => (*t, f, 1u8),
+        Op::Update(t, f) => (*t, f, 2u8),
+        Op::Delete(t, k) => {
+            let t = *t;
+            if t >= state.tables.len() {
+                return Err(StoreError::NoSuchTable);
+            }
+            let table = &mut state.tables[t];
+            if row_find(&table.rows, k.as_slice()) == None {
+                return Err(StoreError::MissingKey);
+            }
+            let old = raw_set(table, k.as_slice(), None);
+            return Ok((Effect::Remove(t, k.clone()), Undo { table: t, key: k.clone(), old: old }));
+        }
+    };
+    if t >= state.tables.len() || t >= state.schema.len() {
+        return Err(StoreError::NoSuchTable);
+    }
+    let def = &state.schema[t];
+    check_record(def, fields)?;
+    let k = record_key(def, fields);
+    let table = &mut state.tables[t];
+    let present = row_find(&table.rows, k.as_slice()) != None;
+    if mode == 0 && present {
+        return Err(StoreError::DuplicateKey);
+    }
+    if mode == 2 && !present {
+        return Err(StoreError::MissingKey);
+    }
+    if unique_clash(table, fields, k.as_slice()) {
+        return Err(StoreError::UniqueViolation);
+    }
+    let old = raw_set(table, k.as_slice(), Some(fields.clone()));
+    bump_seq(def, table, fields);
+    Ok((
+        Effect::Set(t, Row { key: k.clone(), fields: fields.clone() }),
+        Undo { table: t, key: k, old: old },
+    ))
+}
+
+#[total]
+fn seqs_of(state: &State) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for t in state.tables.iter() {
+        out.push(t.seq);
+    }
+    out
+}
+
+#[total]
+fn restore(state: &mut State, mut undo: Vec<Undo>, seqs: &Vec<i64>) {
+    let mut left = undo.len();
+    while left > 0 {
+        left -= 1;
+        match undo.pop() {
+            Some(u) => {
+                if u.table < state.tables.len() {
+                    let _was = raw_set(&mut state.tables[u.table], u.key.as_slice(), u.old);
+                }
+            }
+            None => {}
+        }
+    }
+    let count = state.tables.len();
+    let mut i: usize = 0;
+    while i < count {
+        if i < seqs.len() && i < state.tables.len() {
+            state.tables[i].seq = seqs[i];
+        }
+        i += 1;
+    }
+}
+
+/// Apply a batch to the state. On success the state holds every op and the
+/// result carries the effects to log; on refusal the state is unchanged.
+#[total]
+pub fn apply_batch(state: &mut State, batch: &Batch) -> Result<Applied, StoreError> {
+    let seqs = seqs_of(state);
+    let mut effects: Vec<Effect> = Vec::new();
+    let mut undo: Vec<Undo> = Vec::new();
+    for op in batch.ops.iter() {
+        match apply_op(state, op) {
+            Ok((e, u)) => {
+                effects.push(e);
+                undo.push(u);
+            }
+            Err(why) => {
+                restore(state, undo, &seqs);
+                return Err(why);
+            }
+        }
+    }
+    Ok(Applied { effects: effects, undo: undo, seqs: seqs })
+}
+
+/// Take back an applied batch, as when its log write failed.
+#[total]
+pub fn revert(state: &mut State, applied: Applied) {
+    let Applied { effects: _e, undo, seqs } = applied;
+    restore(state, undo, &seqs);
+}
+
+/// Apply logged effects during recovery. Records are checked against the
+/// schema, so a log from a different schema is refused rather than loaded;
+/// keys are recomputed and must match, so a damaged key cannot slip a record
+/// into the wrong place.
+#[total]
+pub fn replay(state: &mut State, effects: Vec<Effect>) -> Result<(), StoreError> {
+    for e in effects.iter() {
+        match e {
+            Effect::Set(t, row) => {
+                let t = *t;
+                if t >= state.tables.len() || t >= state.schema.len() {
+                    return Err(StoreError::SchemaMismatch);
+                }
+                let def = &state.schema[t];
+                match check_record(def, &row.fields) {
+                    Ok(()) => {}
+                    Err(_) => return Err(StoreError::SchemaMismatch),
+                }
+                if record_key(def, &row.fields) != row.key {
+                    return Err(StoreError::Undecodable);
+                }
+                let table = &mut state.tables[t];
+                let _old = raw_set(table, row.key.as_slice(), Some(row.fields.clone()));
+                bump_seq(def, table, &row.fields);
+            }
+            Effect::Remove(t, k) => {
+                let t = *t;
+                if t >= state.tables.len() {
+                    return Err(StoreError::SchemaMismatch);
+                }
+                let _old = raw_set(&mut state.tables[t], k.as_slice(), None);
+            }
+        }
+    }
+    Ok(())
+}
+
+// ===========================================================================
+// Encoding batches and snapshots
+//
+// A batch is ONE journal record, not one record per effect. rattle-journal's
+// reader keeps every whole record before a torn one, so a batch spread over
+// several records would survive a crash half-applied. In one record, the
+// CRC covers the whole batch and it is all or nothing.
+//
+// Lengths are written as four bytes. A length that does not fit is masked,
+// which can only happen in a buffer far past MAX_RECORD, which framing then
+// refuses, so a masked length never reaches the disk.
+// ===========================================================================
+
+const BATCH_MAGIC: u8 = 0x42; // 'B'
+const SNAP_HEAD: u8 = 0x53; // 'S'
+const SNAP_ROW: u8 = 0x52; // 'R'
+const SNAP_END: u8 = 0x45; // 'E'
+const FORMAT_VERSION: u32 = 1;
+const EFFECT_SET: u8 = 1;
+const EFFECT_REMOVE: u8 = 2;
+
+#[total]
+fn push_len(out: &mut Vec<u8>, n: usize) {
+    push_u32(out, (n & 0xffff_ffff) as u32);
+}
+
+#[total]
+fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    push_len(out, b.len());
+    out.extend_from_slice(b);
+}
+
+#[total]
+fn push_value(out: &mut Vec<u8>, v: &Value) {
+    match v {
+        Value::Null => out.push(TAG_NULL),
+        Value::Int(n) => {
+            out.push(TAG_INT);
+            push_u64(out, offset_i64(*n));
+        }
+        Value::Real(bits) => {
+            out.push(TAG_REAL);
+            push_u64(out, *bits);
+        }
+        Value::Text(t) => {
+            out.push(TAG_TEXT);
+            push_bytes(out, t.as_slice());
+        }
+        Value::Bytes(b) => {
+            out.push(TAG_BYTES);
+            push_bytes(out, b.as_slice());
+        }
+    }
+}
+
+#[total]
+fn push_row(out: &mut Vec<u8>, table: usize, row: &Row) {
+    push_len(out, table);
+    push_bytes(out, row.key.as_slice());
+    push_len(out, row.fields.len());
+    for v in row.fields.iter() {
+        push_value(out, v);
+    }
+}
+
+/// The journal payload for a batch's effects.
+#[total]
+pub fn encode_effects(effects: &Vec<Effect>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(BATCH_MAGIC);
+    push_len(&mut out, effects.len());
+    for e in effects.iter() {
+        match e {
+            Effect::Set(t, row) => {
+                out.push(EFFECT_SET);
+                push_row(&mut out, *t, row);
+            }
+            Effect::Remove(t, k) => {
+                out.push(EFFECT_REMOVE);
+                push_len(&mut out, *t);
+                push_bytes(&mut out, k.as_slice());
+            }
+        }
+    }
+    out
+}
+
+#[total]
+fn take_u8(buf: &[u8], at: &mut usize) -> Option<u8> {
+    if *at < buf.len() {
+        let b = buf[*at];
+        *at += 1;
+        Some(b)
+    } else {
+        None
+    }
+}
+
+#[total]
+fn take_u32(buf: &[u8], at: &mut usize) -> Option<u32> {
+    let a = take_u8(buf, at)?;
+    let b = take_u8(buf, at)?;
+    let c = take_u8(buf, at)?;
+    let d = take_u8(buf, at)?;
+    Some(((a as u32) << 24) | ((b as u32) << 16) | ((c as u32) << 8) | (d as u32))
+}
+
+#[total]
+fn take_u64(buf: &[u8], at: &mut usize) -> Option<u64> {
+    let hi = take_u32(buf, at)?;
+    let lo = take_u32(buf, at)?;
+    Some(((hi as u64) << 32) | (lo as u64))
+}
+
+/// A length-prefixed byte string. The length is checked against what is left
+/// before anything is allocated, so a damaged length cannot ask for gigabytes.
+#[total]
+fn take_bytes(buf: &[u8], at: &mut usize) -> Option<Vec<u8>> {
+    let n = take_u32(buf, at)? as usize;
+    if *at > buf.len() {
+        return None;
+    }
+    if n > buf.len() - *at {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        if *at < buf.len() {
+            out.push(buf[*at]);
+            *at += 1;
+        }
+        i += 1;
+    }
+    Some(out)
+}
+
+#[total]
+fn take_value(buf: &[u8], at: &mut usize) -> Option<Value> {
+    let tag = take_u8(buf, at)?;
+    if tag == TAG_NULL {
+        Some(Value::Null)
+    } else if tag == TAG_INT {
+        Some(Value::Int(unoffset_i64(take_u64(buf, at)?)))
+    } else if tag == TAG_REAL {
+        Some(Value::Real(take_u64(buf, at)?))
+    } else if tag == TAG_TEXT {
+        Some(Value::Text(take_bytes(buf, at)?))
+    } else if tag == TAG_BYTES {
+        Some(Value::Bytes(take_bytes(buf, at)?))
+    } else {
+        None
+    }
+}
+
+/// A table number, key and fields. Each field consumes at least one byte, so
+/// a damaged count fails at the end of the buffer instead of looping long.
+#[total]
+fn take_row(buf: &[u8], at: &mut usize) -> Option<(usize, Row)> {
+    let t = take_u32(buf, at)? as usize;
+    let k = take_bytes(buf, at)?;
+    let n = take_u32(buf, at)?;
+    let mut fields: Vec<Value> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n {
+        fields.push(take_value(buf, at)?);
+        i += 1;
+    }
+    Some((t, Row { key: k, fields: fields }))
+}
+
+/// Parse a batch payload. `None` for anything that is not exactly one
+/// well-formed batch, trailing bytes included.
+#[total]
+pub fn decode_effects(buf: &[u8]) -> Option<Vec<Effect>> {
+    let mut at: usize = 0;
+    if take_u8(buf, &mut at)? != BATCH_MAGIC {
+        return None;
+    }
+    let n = take_u32(buf, &mut at)?;
+    let mut out: Vec<Effect> = Vec::new();
+    let mut i: u32 = 0;
+    while i < n {
+        let kind = take_u8(buf, &mut at)?;
+        if kind == EFFECT_SET {
+            let (t, row) = take_row(buf, &mut at)?;
+            out.push(Effect::Set(t, row));
+        } else if kind == EFFECT_REMOVE {
+            let t = take_u32(buf, &mut at)? as usize;
+            let k = take_bytes(buf, &mut at)?;
+            out.push(Effect::Remove(t, k));
+        } else {
+            return None;
+        }
+        i += 1;
+    }
+    if at != buf.len() {
+        return None;
+    }
+    Some(out)
+}
+
+/// A schema as bytes, written into every snapshot so that opening one under a
+/// different schema is refused instead of misread.
+#[total]
+pub fn encode_schema(schema: &Vec<TableDef>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_len(&mut out, schema.len());
+    for def in schema.iter() {
+        push_len(&mut out, def.columns.len());
+        for col in def.columns.iter() {
+            let kind: u8 = match col.kind {
+                Kind::Int => 1,
+                Kind::Real => 2,
+                Kind::Text => 3,
+                Kind::Bytes => 4,
+            };
+            out.push(kind);
+            out.push(if col.nullable { 1 } else { 0 });
+        }
+        push_len(&mut out, def.key.len());
+        for &c in def.key.iter() {
+            push_len(&mut out, c);
+        }
+        push_len(&mut out, def.indexes.len());
+        for ix in def.indexes.iter() {
+            push_len(&mut out, ix.column);
+            out.push(if ix.unique { 1 } else { 0 });
+        }
+    }
+    out
+}
+
+/// A snapshot as journal records: a header naming the format, schema and
+/// sequences; one record per row; and a trailer with the row count, so that a
+/// snapshot missing its end is recognised as incomplete.
+#[total]
+pub fn snapshot_records(state: &State) -> Vec<Vec<u8>> {
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    let mut head: Vec<u8> = Vec::new();
+    head.push(SNAP_HEAD);
+    push_u32(&mut head, FORMAT_VERSION);
+    push_bytes(&mut head, encode_schema(&state.schema).as_slice());
+    push_len(&mut head, state.tables.len());
+    let mut t: usize = 0;
+    while t < state.tables.len() {
+        push_u64(&mut head, offset_i64(state.tables[t].seq));
+        t += 1;
+    }
+    records.push(head);
+    let mut count: u64 = 0;
+    let mut i: usize = 0;
+    while i < state.tables.len() {
+        let rows = &state.tables[i].rows;
+        let mut j: usize = 0;
+        while j < rows.len() {
+            let mut rec: Vec<u8> = Vec::new();
+            rec.push(SNAP_ROW);
+            push_row(&mut rec, i, &rows[j]);
+            records.push(rec);
+            count = count.saturating_add(1);
+            j += 1;
+        }
+        i += 1;
+    }
+    let mut end: Vec<u8> = Vec::new();
+    end.push(SNAP_END);
+    push_u64(&mut end, count);
+    records.push(end);
+    records
+}
+
+/// Rebuild every index from the rows, after a snapshot load: collect, then
+/// sort once, rather than inserting entry by entry.
+#[total]
+fn rebuild_indexes(table: &mut Table) {
+    let count = table.indexes.len();
+    let mut i: usize = 0;
+    while i < count {
+        if i < table.indexes.len() {
+            let entries = index_entries(&table.rows, table.indexes[i].column);
+            table.indexes[i].entries = entries;
+        }
+        i += 1;
+    }
+}
+
+/// Every row's entry for one column, sorted.
+#[total]
+fn index_entries(rows: &Vec<Row>, c: usize) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut j: usize = 0;
+    while j < rows.len() {
+        entries.push(Entry { value: field_key(&rows[j].fields, c), key: rows[j].key.clone() });
+        j += 1;
+    }
+    entries.sort();
+    entries
+}
+
+/// Load a snapshot's records into a fresh state. An empty list is no snapshot
+/// at all, which is an empty store. Rows must arrive in strictly increasing key
+/// order per table, as they were written; anything else is `Undecodable`.
+#[total]
+pub fn load_snapshot(schema: &Vec<TableDef>, records: &Vec<Vec<u8>>) -> Result<State, StoreError> {
+    let mut state = State::new(schema);
+    if records.len() == 0 {
+        return Ok(state);
+    }
+    // Header.
+    let head = records[0].as_slice();
+    let mut at: usize = 0;
+    let ok_head = match take_u8(head, &mut at) {
+        Some(b) => b == SNAP_HEAD,
+        None => false,
+    };
+    if !ok_head {
+        return Err(StoreError::Undecodable);
+    }
+    match take_u32(head, &mut at) {
+        Some(v) => {
+            if v != FORMAT_VERSION {
+                return Err(StoreError::Undecodable);
+            }
+        }
+        None => return Err(StoreError::Undecodable),
+    }
+    match take_bytes(head, &mut at) {
+        Some(s) => {
+            if s != encode_schema(schema) {
+                return Err(StoreError::SchemaMismatch);
+            }
+        }
+        None => return Err(StoreError::Undecodable),
+    }
+    match take_u32(head, &mut at) {
+        Some(n) => {
+            if n as usize != state.tables.len() {
+                return Err(StoreError::SchemaMismatch);
+            }
+        }
+        None => return Err(StoreError::Undecodable),
+    }
+    let count = state.tables.len();
+    let mut i: usize = 0;
+    while i < count {
+        match take_u64(head, &mut at) {
+            Some(u) => {
+                if i < state.tables.len() {
+                    state.tables[i].seq = unoffset_i64(u);
+                }
+            }
+            None => return Err(StoreError::Undecodable),
+        }
+        i += 1;
+    }
+    if at != head.len() {
+        return Err(StoreError::Undecodable);
+    }
+    // Rows, then the trailer, which must be last.
+    let mut rows: u64 = 0;
+    let mut r: usize = 1;
+    let mut ended = false;
+    while r < records.len() {
+        let rec = records[r].as_slice();
+        if ended {
+            return Err(StoreError::Undecodable);
+        }
+        let mut at: usize = 0;
+        let kind = match take_u8(rec, &mut at) {
+            Some(b) => b,
+            None => return Err(StoreError::Undecodable),
+        };
+        if kind == SNAP_ROW {
+            let (t, row) = match take_row(rec, &mut at) {
+                Some(x) => x,
+                None => return Err(StoreError::Undecodable),
+            };
+            if at != rec.len() {
+                return Err(StoreError::Undecodable);
+            }
+            if t >= state.tables.len() || t >= state.schema.len() {
+                return Err(StoreError::SchemaMismatch);
+            }
+            match check_record(&state.schema[t], &row.fields) {
+                Ok(()) => {}
+                Err(_) => return Err(StoreError::SchemaMismatch),
+            }
+            if record_key(&state.schema[t], &row.fields) != row.key {
+                return Err(StoreError::Undecodable);
+            }
+            let table = &mut state.tables[t];
+            let n = table.rows.len();
+            if n > 0 {
+                if !(table.rows[n - 1].key < row.key) {
+                    return Err(StoreError::Undecodable);
+                }
+            }
+            table.rows.push(row);
+            rows = rows.saturating_add(1);
+        } else if kind == SNAP_END {
+            match take_u64(rec, &mut at) {
+                Some(n) => {
+                    if n != rows || at != rec.len() {
+                        return Err(StoreError::Undecodable);
+                    }
+                }
+                None => return Err(StoreError::Undecodable),
+            }
+            ended = true;
+        } else {
+            return Err(StoreError::Undecodable);
+        }
+        r += 1;
+    }
+    if !ended {
+        return Err(StoreError::Undecodable);
+    }
+    let tables = state.tables.len();
+    let mut j: usize = 0;
+    while j < tables {
+        if j < state.tables.len() {
+            rebuild_indexes(&mut state.tables[j]);
+        }
+        j += 1;
+    }
+    Ok(state)
+}
+
+// ===========================================================================
+// Recovery decisions
+// ===========================================================================
+
+/// What to do with a log, given how it ended.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Decision {
+    /// Every byte was a whole record: replay it all.
+    Replay,
+    /// A crash cut the last record short: replay what is whole, then cut the
+    /// partial record off, so the next append is not written after it and lost.
+    ReplayAndTruncate,
+    /// A whole record fails its checksum, or claims an impossible length.
+    /// Not a crash state; refuse to open rather than drop what follows.
+    Refuse,
+}
+
+#[total]
+pub fn decide(stopped: &Stopped) -> Decision {
+    match stopped {
+        Stopped::Clean => Decision::Replay,
+        Stopped::TornTail => Decision::ReplayAndTruncate,
+        Stopped::Corrupt => Decision::Refuse,
+        Stopped::TooLong => Decision::Refuse,
+    }
+}
+
+/// What opening a store found.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct OpenReport {
+    /// Rows loaded from the snapshot.
+    pub snapshot_rows: usize,
+    /// Batches replayed from the log.
+    pub batches: usize,
+    /// Bytes of torn tail cut from the log; zero after a clean shutdown.
+    pub torn_bytes: usize,
+}
+
+/// Rebuild state from a snapshot's records and a recovered log. This is the
+/// whole of recovery's judgement; the shell only reads files and truncates.
+#[total]
+pub fn recover_state(
+    schema: &Vec<TableDef>,
+    snapshot: &Vec<Vec<u8>>,
+    log: &Recovered,
+) -> Result<(State, usize), StoreError> {
+    match decide(&log.stopped) {
+        Decision::Refuse => return Err(StoreError::Corrupt),
+        _ => {}
+    }
+    let mut state = load_snapshot(schema, snapshot)?;
+    let mut batches: usize = 0;
+    for rec in log.records.iter() {
+        let effects = match decode_effects(rec.as_slice()) {
+            Some(e) => e,
+            None => return Err(StoreError::Undecodable),
+        };
+        replay(&mut state, effects)?;
+        batches = batches.saturating_add(1);
+    }
+    Ok((state, batches))
+}
+
+// ===========================================================================
+// The IO shell. Not total: every function here may block in a syscall.
+// Correctness rests on rattle-journal's recipe and on the kernel honouring
+// fsync. Files, all in one directory:
+//
+//   store.log        the journal: one record per committed batch
+//   store.snap       the last checkpoint, replaced atomically
+//   store.snap.new   scratch for the replacement
+//   store.lock       held exclusively while the store is open
+// ===========================================================================
+
+/// An open store. Reads go through `state()`; writes through `commit`.
+#[derive(Drop)]
+#[partial]
+pub struct Store {
+    state: State,
+    dir: String,
+    log: String,
+    snap: String,
+    scratch: String,
+    /// Bytes of the log known to be whole, so a failed append can be cut back.
+    good: usize,
+    /// Set when an IO failure leaves the log's length unknown.
+    poisoned: bool,
+    _lock: File,
+}
+
+#[partial]
+#[unconfined]
+fn join(dir: &str, name: &str) -> String {
+    let mut s = String::new();
+    s.push_str(dir);
+    s.push_str("/");
+    s.push_str(name);
+    s
+}
+
+#[partial]
+#[unconfined]
+fn io_err(e: io::Error) -> StoreError {
+    StoreError::Io(e.kind())
+}
+
+/// Take the directory's lock without waiting. rattle-journal's
+/// `lock_exclusive` blocks until the lock is free, which for an `open` call
+/// means hanging forever behind a process that is not going to let go; a
+/// second opener should be told, not parked.
+#[partial]
+#[unconfined]
+fn lock_dir(dir: &str) -> Result<File, StoreError> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .open(join(dir, "store.lock").as_str())
+        .map_err(io_err)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(StoreError::Locked),
+        Err(TryLockError::Error(e)) => Err(io_err(e)),
+    }
+}
+
+impl Store {
+    /// Open or create a store in `dir`, recovering from whatever a crash left.
+    ///
+    /// A torn tail is cut off and reported in `torn_bytes`. A corrupt log, an
+    /// incomplete snapshot or a schema mismatch is refused, leaving the files
+    /// as they were for an operator to look at. A directory another `Store`
+    /// has open is refused with `Locked`; the lock is released when the
+    /// `Store` is dropped.
+    #[partial]
+    #[unconfined]
+    pub fn open(dir: &str, schema: Vec<TableDef>) -> Result<(Store, OpenReport), StoreError> {
+        check_schema(&schema)?;
+        fs::create_dir_all(dir).map_err(io_err)?;
+        let lock = lock_dir(dir)?;
+        let log = join(dir, "store.log");
+        let snap = join(dir, "store.snap");
+        let scratch = join(dir, "store.snap.new");
+
+        let snapshot = read_log(snap.as_str()).map_err(io_err)?;
+        if snapshot.stopped != Stopped::Clean {
+            // A snapshot is replaced by rename, never appended to, so it has
+            // no legitimate torn state.
+            return Err(StoreError::Undecodable);
+        }
+        let recovered = read_log(log.as_str()).map_err(io_err)?;
+        let (state, batches) = recover_state(&schema, &snapshot.records, &recovered)?;
+        // Every record but the header and the trailer is a row.
+        let snapshot_rows = snapshot.records.len().saturating_sub(2);
+
+        let mut torn: usize = 0;
+        if decide(&recovered.stopped) == Decision::ReplayAndTruncate {
+            let len = fs::metadata(log.as_str()).map_err(io_err)?.len() as usize;
+            torn = len.saturating_sub(recovered.good_bytes);
+            truncate_to(log.as_str(), recovered.good_bytes).map_err(io_err)?;
+        }
+
+        let mut d = String::new();
+        d.push_str(dir);
+        let store = Store {
+            state: state,
+            dir: d,
+            log: log,
+            snap: snap,
+            scratch: scratch,
+            good: recovered.good_bytes,
+            poisoned: false,
+            _lock: lock,
+        };
+        Ok((store, OpenReport { snapshot_rows: snapshot_rows, batches: batches, torn_bytes: torn }))
+    }
+
+    /// The current state, for reads.
+    #[partial]
+    #[unconfined]
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// Bytes in the log since the last checkpoint.
+    #[partial]
+    #[unconfined]
+    pub fn log_bytes(&self) -> usize {
+        self.good
+    }
+
+    /// Apply a batch and make it durable: every op or none, in memory and on
+    /// disk. Returns once the batch is fsync'd. A refused op leaves nothing
+    /// changed; a failed write is rolled back in memory and cut off the log.
+    #[partial]
+    #[unconfined]
+    pub fn commit(&mut self, batch: &Batch) -> Result<(), StoreError> {
+        if self.poisoned {
+            return Err(StoreError::Poisoned);
+        }
+        let applied = apply_batch(&mut self.state, batch)?;
+        if applied.effects.len() == 0 {
+            return Ok(());
+        }
+        let payload = encode_effects(&applied.effects);
+        if payload.len() > MAX_RECORD {
+            revert(&mut self.state, applied);
+            return Err(StoreError::TooLarge);
+        }
+        match append(self.log.as_str(), payload.as_slice()) {
+            Ok(()) => {
+                self.good = self.good.saturating_add(HEADER_LEN).saturating_add(payload.len());
+                Ok(())
+            }
+            Err(e) => {
+                revert(&mut self.state, applied);
+                // Part of the record may have reached the file. Cut back to the
+                // last whole record, or the next append would land after a
+                // partial frame and never be read again.
+                if truncate_to(self.log.as_str(), self.good).is_err() {
+                    self.poisoned = true;
+                }
+                Err(io_err(e))
+            }
+        }
+    }
+
+    /// Write a snapshot and empty the log. Snapshot first, then truncate, so a
+    /// crash between the two leaves a log that replays idempotently over the
+    /// snapshot. Any failure poisons the store, because the log's length is
+    /// then unknown; reopening recovers.
+    #[partial]
+    #[unconfined]
+    pub fn checkpoint(&mut self) -> Result<(), StoreError> {
+        if self.poisoned {
+            return Err(StoreError::Poisoned);
+        }
+        let records = snapshot_records(&self.state);
+        let bytes = match frame_all(&records) {
+            Some(b) => b,
+            None => return Err(StoreError::TooLarge),
+        };
+        match checkpoint(
+            self.snap.as_str(),
+            self.scratch.as_str(),
+            self.log.as_str(),
+            self.dir.as_str(),
+            bytes.as_slice(),
+        ) {
+            Ok(()) => {
+                self.good = 0;
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(io_err(e))
+            }
+        }
+    }
+}
