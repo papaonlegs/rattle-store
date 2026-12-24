@@ -82,7 +82,7 @@ A store is a directory holding `store.snap` (the last snapshot), `store.log`
 
 No change to the format or the calls.
 
-- After an fsync of the log has failed, the next `write` in that process writes a
+- After an fsync of the log has failed, the next `write` on that `Store` writes a
   new snapshot instead of trying the fsync again, because on Linux the second try
   can say "done" although the bytes never reached the disk.
 - `create` syncs every folder it makes, not only the last.
@@ -271,8 +271,10 @@ README describes.
 
 **A failed fsync is not forgotten.** On Linux, an fsync that fails and is tried
 again can say "done" although the bytes never reached the disk. So after one has
-failed on the log, the next `write` in that process writes a new snapshot instead
-of trusting the log. Another process can't know. If you see an `Io` error from
+failed on the log, the next `write` on that `Store` writes a new snapshot instead
+of trusting the log. A failed append that could be cut off cleanly needs none.
+Another process can't know, nor can a `Store` opened afresh, so keep the one you
+have and call `write` on it again. If you see an `Io` error from
 `write` or `commit`, suspect the disk: `copy_to` a different one.
 
 **Torn, corrupt and undecodable are three different answers.** A torn tail is
@@ -362,7 +364,7 @@ guards in the pure core are run-time clamps rather than proved facts (for
 example, a search result reused as an insert position is bounds-checked again).
 They cost a comparison and keep the proofs to bounds and measures.
 
-**Tested:** 132 cases in one process, and 36 checks with several. All
+**Tested:** 132 cases in one process, and 37 checks with several. All
 self-checking, non-zero exit on any failure.
 
 ```bash

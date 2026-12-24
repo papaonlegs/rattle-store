@@ -90,6 +90,7 @@ upgrade() {
   # a snapshot with later batches in the log, which no 0.1 case leaves behind
   cp -r "$top/old/schema" "$top/old/both"; cp "$top/old/batch/store.log" "$top/old/both/store.log"
   cp -r "$top/old/schema" "$top/old/nolog"; rm "$top/old/nolog/store.log"
+  cp -r "$top/old/schema" "$top/unnamed"
   cp "$top/old/recover/store.log" "$top/old-recover.log"
   while read -r name want; do
     d=$top/old/$name
@@ -104,6 +105,7 @@ index 0 3 3 0 1
 both 1 1 0 1 6
 END
   is "$("$cases" posts "$top/old/recover" 0)" "2 10 a moved 3 10 a x " "record by record"
+  (cd "$top/unnamed" && "$cases" upgrade "" 0 && "$cases" total "" 0) >/dev/null; ok $? "upgrade takes an empty folder name too"
   # killed after the new snapshot and before the old log was emptied
   cp "$top/old-recover.log" "$top/old/recover/store.log"
   "$cases" total "$top/old/recover" 0 >/dev/null; is $? 4 "an upgrade cut short is still OldFormat"

@@ -181,7 +181,9 @@ pub enum StoreError {
     Undecodable,
     /// A system call failed.
     Io(io::ErrorKind),
-    /// An earlier IO failure left the on-disk length unknown; reopen the store.
+    /// An earlier IO failure left the on-disk length unknown. Drop this `Writer`
+    /// and call `write` again on the same `Store`; opened afresh, it would not
+    /// know that the disk had failed.
     Poisoned,
     /// The directory's lock was not free within the time allowed.
     Locked,
@@ -1989,7 +1991,7 @@ fn take_lock(paths: &Paths, exclusive: bool, wait: Duration) -> Result<File, Sto
 #[partial]
 #[unconfined]
 pub fn last_writer(dir: &str) -> Option<u32> {
-    match fs::read_to_string(join(dir, "store.lock").as_str()) {
+    match fs::read_to_string(paths_in(dir).lock.as_str()) {
         Ok(s) => match s.as_str().parse::<u32>() {
             Ok(n) => Some(n),
             Err(_) => None,
@@ -2216,7 +2218,9 @@ impl Store {
     /// Make a new, empty store in `dir`, making the directory if needed.
     /// `Exists` if there is one already, or a part of one. If a crash cuts this
     /// short, the directory holds either no store yet, so it can be run again,
-    /// or an empty one without a log, which `open` refuses; delete it.
+    /// or an empty one without a log, which `open` refuses; delete it. If it has
+    /// to make several directories and may not read the one above them, it fails
+    /// after making them; run again, it succeeds without syncing that one.
     #[partial]
     #[unconfined]
     pub fn create(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<Store, StoreError> {
@@ -2434,7 +2438,15 @@ impl Store {
             if self.synced == None {
                 // The names too: a `create` that failed at its last step may
                 // have left them unsynced.
-                sync_dir(self.paths.dir.as_str()).map_err(io_err)?;
+                match sync_dir(self.paths.dir.as_str()) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        // A directory we may use but not read is its maker's to sync.
+                        if e.kind() != io::ErrorKind::PermissionDenied {
+                            return Err(io_err(e));
+                        }
+                    }
+                }
             }
             self.synced = Some(self.pos.number);
         }
@@ -2485,6 +2497,7 @@ impl Store {
     pub fn upgrade(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<OpenReport, StoreError> {
         check_schema(schema)?;
         let paths = paths_in(dir);
+        let dir = paths.dir.as_str();
         match present(&paths) {
             Ok(()) => {}
             Err(StoreError::OldFormat) => {}
