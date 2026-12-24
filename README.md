@@ -228,8 +228,9 @@ missing from the *end* of the log. A process that had read them does see it.
 **Files put back under a running process are noticed.** Before it trusts its
 place in the log, `refresh` reads the last batch it knows again. If that is not
 there, or an older snapshot is, the answer is `Changed`: memory stays as it was,
-nothing is written, and the process has to open the store again. A `Writer`
-checks the files the same way before it writes. One case can't be seen: a copy
+nothing is written, and the process has to open the store again. Before
+a `Writer` writes, it checks that the log's length and the snapshot are still
+the ones it knows. One case can't be seen: a copy
 that was put back and then written to until its *snapshot* is past what the
 process had read. That looks like any new snapshot, so stop the programs that
 use a store before you put a copy back.
