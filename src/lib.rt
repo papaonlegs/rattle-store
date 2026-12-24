@@ -1883,7 +1883,9 @@ fn join(dir: &str, name: &str) -> String {
 
 #[partial]
 #[unconfined]
-fn paths_in(dir: &str) -> Paths {
+fn paths_in(given: &str) -> Paths {
+    // An empty name is the working directory, not the root.
+    let dir = if given.len() == 0 { "." } else { given };
     let mut d = String::new();
     d.push_str(dir);
     Paths {
@@ -2113,6 +2115,22 @@ fn load(paths: &Paths, schema: &Vec<TableDef>) -> Result<Loaded, StoreError> {
     })
 }
 
+/// The directories on the way to `dir`, itself included, that aren't there yet.
+#[partial]
+#[unconfined]
+fn missing_in(dir: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut so_far = String::new();
+    for part in dir.split('/') {
+        so_far.push_str(part);
+        if part.len() > 0 && fs::metadata(so_far.as_str()).is_err() {
+            out.push(so_far.clone());
+        }
+        so_far.push_str("/");
+    }
+    out
+}
+
 /// Write a new store: the snapshot, whose arrival makes the directory a store,
 /// and then an empty log. In this order a log without a snapshot can only mean
 /// that the snapshot was lost.
@@ -2126,22 +2144,29 @@ fn write_new(
     link: u32,
     wait: Duration,
 ) -> Result<Position, StoreError> {
+    let paths = paths_in(dir);
+    let dir = paths.dir.as_str();
     let there = fs::metadata(dir).is_ok();
+    let new = missing_in(dir);
     fs::create_dir_all(dir).map_err(io_err)?;
-    // The directory's own entry may be new and has to be synced too. Opened
-    // now, so that a failure comes before anything is made. A directory that
-    // was made for us, under a parent we may not read, is its maker's to sync.
-    let parent = match File::open(join(dir, "..").as_str()) {
-        Ok(f) => Some(f),
-        Err(e) => {
-            if there && e.kind() == io::ErrorKind::PermissionDenied {
-                None
-            } else {
-                return Err(io_err(e));
+    // Each new directory's entry is in the one above it, which has to be synced
+    // too. Opened now, so that a failure comes before anything is made. A
+    // directory that was made for us, under a parent we may not read, is its
+    // maker's to sync.
+    let mut parents: Vec<File> = Vec::new();
+    for made in new.iter() {
+        parents.push(File::open(join(made.as_str(), "..").as_str()).map_err(io_err)?);
+    }
+    if there {
+        match File::open(join(dir, "..").as_str()) {
+            Ok(f) => parents.push(f),
+            Err(e) => {
+                if e.kind() != io::ErrorKind::PermissionDenied {
+                    return Err(io_err(e));
+                }
             }
         }
-    };
-    let paths = paths_in(dir);
+    }
     let _lock = take_lock(&paths, true, wait)?;
     if len_of(paths.snap.as_str())?.is_some() || len_of(paths.log.as_str())?.is_some() {
         return Err(StoreError::Exists);
@@ -2157,9 +2182,8 @@ fn write_new(
         log.sync_all().map_err(io_err)?;
     }
     sync_dir(dir).map_err(io_err)?;
-    match parent {
-        Some(f) => f.sync_all().map_err(io_err)?,
-        None => {}
+    for parent in parents.iter() {
+        parent.sync_all().map_err(io_err)?;
     }
     Ok(after_snapshot(stamp))
 }
@@ -2182,14 +2206,17 @@ pub struct Store {
     news_bytes: usize,
     /// The batch up to which this process knows the log to be on the disk.
     synced: Option<u64>,
+    /// An fsync of the log has failed here. Trying again can say "done" on Linux
+    /// although the bytes never reached the disk, so the log can't be trusted
+    /// until everything has been written afresh.
+    doubt: bool,
 }
 
 impl Store {
     /// Make a new, empty store in `dir`, making the directory if needed.
     /// `Exists` if there is one already, or a part of one. If a crash cuts this
     /// short, the directory holds either no store yet, so it can be run again,
-    /// or an empty one without a log, which `open` refuses; delete it. Of the
-    /// directories it makes, only the last one's entry is synced.
+    /// or an empty one without a log, which `open` refuses; delete it.
     #[partial]
     #[unconfined]
     pub fn create(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<Store, StoreError> {
@@ -2204,6 +2231,7 @@ impl Store {
             news: no_news(),
             news_bytes: 0,
             synced: Some(0),
+            doubt: false,
         })
     }
 
@@ -2242,6 +2270,7 @@ impl Store {
             news: no_news(),
             news_bytes: 0,
             synced: None,
+            doubt: false,
         };
         Ok((store, report))
     }
@@ -2373,8 +2402,9 @@ impl Store {
     }
 
     /// Take the store for writing: wait up to `wait` for the lock, refresh, cut
-    /// off a torn tail, and make sure that what others wrote is on the disk, so
-    /// nothing is decided on a batch that a power cut could still take back.
+    /// off a torn tail, and sync what others wrote, so that nothing is decided on
+    /// a batch that a power cut could still take back. If an fsync of the log
+    /// has failed in this process, a new snapshot is written instead.
     /// The lock is held until the `Writer` is dropped, so what a caller decides
     /// from `Writer::state` is still true when it commits.
     #[partial]
@@ -2384,14 +2414,37 @@ impl Store {
         let lock = take_lock(&self.paths, true, wait)?;
         let torn = self.catch_up()?;
         if torn > 0 {
-            truncate_to(self.paths.log.as_str(), self.pos.good).map_err(io_err)?;
+            match truncate_to(self.paths.log.as_str(), self.pos.good) {
+                Ok(()) => {}
+                Err(e) => {
+                    self.doubt = true;
+                    return Err(io_err(e));
+                }
+            }
         }
-        if self.synced != Some(self.pos.number) {
+        if self.synced != Some(self.pos.number) && !self.doubt {
             let log = File::open(self.paths.log.as_str()).map_err(io_err)?;
-            log.sync_all().map_err(io_err)?;
+            match log.sync_all() {
+                Ok(()) => {}
+                Err(e) => {
+                    self.doubt = true;
+                    return Err(io_err(e));
+                }
+            }
+            if self.synced == None {
+                // The names too: a `create` that failed at its last step may
+                // have left them unsynced.
+                sync_dir(self.paths.dir.as_str()).map_err(io_err)?;
+            }
             self.synced = Some(self.pos.number);
         }
-        Ok(Writer { store: self, poisoned: false, _lock: lock })
+        let mut writer = Writer { store: self, poisoned: false, _lock: lock };
+        if writer.store.doubt {
+            writer.checkpoint()?;
+            writer.store.synced = Some(writer.store.pos.number);
+            writer.store.doubt = false;
+        }
+        Ok(writer)
     }
 
     /// `write` and then `commit`, for a batch that does not depend on what is
@@ -2579,6 +2632,7 @@ impl<'a> Writer<'a> {
                 // partial frame and never be read again.
                 if truncate_to(self.store.paths.log.as_str(), self.store.pos.good).is_err() {
                     self.poisoned = true;
+                    self.store.doubt = true;
                 }
                 Err(io_err(e))
             }

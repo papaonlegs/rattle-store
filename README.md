@@ -16,7 +16,7 @@ value, or for a range of keys, and you compose anything else in your own code.
 ## Use
 
 ```starlark
-bazel_dep(name = "rattle_store", version = "0.2.0")
+bazel_dep(name = "rattle_store", version = "0.2.1")
 ```
 
 ```rattle
@@ -77,6 +77,16 @@ let newest = store.state().scan_back(ROUNDS, 5)?;                 // ORDER BY id
 A store is a directory holding `store.snap` (the last snapshot), `store.log`
 (the batches since), `store.snap.new` (scratch), and `store.lock` and
 `store.gate`. Never delete the last two while anything has the store open.
+
+## Changes in 0.2.1
+
+No change to the format or the calls.
+
+- After an fsync of the log has failed, the next `write` in that process writes a
+  new snapshot instead of trying the fsync again, because on Linux the second try
+  can say "done" although the bytes never reached the disk.
+- `create` syncs every folder it makes, not only the last.
+- An empty folder name means the working directory. It used to mean the root.
 
 ## Changes in 0.2.0
 
@@ -255,8 +265,15 @@ overwrote. If any op is refused, those records are played back in reverse,
 indexes and id sequences included, and nothing is written to disk. If the write
 itself fails, the batch is reverted in memory and the log is cut back to the last
 whole record. If that cut also fails, the writer is `Poisoned`, and the next
-`write` reads what the disk really holds. Otherwise the next append would land behind a partial frame and be
-silently invisible forever, the trap rattle-journal's README describes.
+`write` reads the files again. Otherwise the next append would land behind a
+partial frame and be silently invisible forever, the trap rattle-journal's
+README describes.
+
+**A failed fsync is not forgotten.** On Linux, an fsync that fails and is tried
+again can say "done" although the bytes never reached the disk. So after one has
+failed on the log, the next `write` in that process writes a new snapshot instead
+of trusting the log. Another process can't know. If you see an `Io` error from
+`write` or `commit`, suspect the disk: `copy_to` a different one.
 
 **Torn, corrupt and undecodable are three different answers.** A torn tail is
 the expected state after a power cut: `open` reports it as `torn_bytes`, and
@@ -301,7 +318,7 @@ call `take_news` now and then and drop the result.
 **A plain read can be ahead of the disk.** If a process is killed after writing a
 batch and before its fsync, others see the batch, but a power cut could still
 take it back. `write` syncs the log before it returns if anything new came in,
-so nothing is decided on such a batch.
+so nothing is decided on such a batch, as far as fsync tells the truth.
 
 **Damage keeps what came before it.** `open` refuses a damaged log.
 `open_damaged` gives everything before the damage, and won't write; `copy_to`
@@ -345,7 +362,7 @@ guards in the pure core are run-time clamps rather than proved facts (for
 example, a search result reused as an insert position is bounds-checked again).
 They cost a comparison and keep the proofs to bounds and measures.
 
-**Tested:** 132 cases in one process, and 25 checks with several. All
+**Tested:** 132 cases in one process, and 36 checks with several. All
 self-checking, non-zero exit on any failure.
 
 ```bash
@@ -367,7 +384,7 @@ are then skipped, and say so.
 | Several handles | a refresh brings in what others wrote; a writer refreshes first, so ids don't collide; a new snapshot is noticed even when the new log has outgrown the old |
 | Identity and history | another store in the same place, or its log; a log that lost what was already read; a batch missing from the middle, or there twice; a batch from a history that parted; files put back from a copy under an open handle or a held writer; damage met while following; a batch that doesn't fit the schema is refused whole |
 | Locks, copies | one writer or many readers; a copy has the same records and ids; `raise_ids` lasts |
-| **Several processes** | four writers and two followers at once lose nothing and reuse no id; after 25 `kill -9`s in the middle of writes every acknowledged record is there, and at most one more; a waiting writer goes before new readers; a killed holder frees the lock; stores written by the real 0.1.0 program upgrade with everything in them, also when the first try was cut short |
+| **Several processes** | four writers and two followers at once lose nothing and reuse no id; after 25 `kill -9`s in the middle of writes every acknowledged record is there, and at most one more; a waiting writer goes before new readers; a killed holder frees the lock; stores written by the real 0.1.0 program upgrade with everything in them, also when the first try was cut short; when an fsync of the log fails (made to, with `strace`), the write fails, the next one starts a new snapshot, and nothing saved is lost |
 
 The suite was checked against planted bugs. In 0.1.0: no rollback, corruption
 treated as a torn tail, no index rebuild after loading a snapshot, and one
