@@ -64,11 +64,10 @@ let (mut store, report) = Store::open("/var/lib/app/store", &schema, wait)?;
 store.refresh(wait)?;
 
 // Reads.
-let round = store.state().get(ROUNDS, key1(&Value::Int(id)).as_slice())?;
-let posts = store.state().lookup(POSTS, 1, &Value::Int(id))?;   // via the index, in key order
+let round = store.state().get(ROUNDS, key1(&Value::Int(1)).as_slice())?;
+let posts = store.state().lookup(POSTS, 1, &Value::Int(1))?;   // via the index, in key order
 let open = store.state().lookup(ROUNDS, 2, &text("takes"))?;
 let newest = store.state().scan_back(ROUNDS, 5)?;                 // ORDER BY id DESC LIMIT 5
-
 ```
 
 A store is a directory holding `store.snap` (the last snapshot), `store.log`
