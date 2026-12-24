@@ -20,6 +20,8 @@ bazel_dep(name = "rattle_store", version = "0.2.0")
 ```
 
 ```rattle
+use std::time::Duration;
+
 use rattle_store::{Batch, IndexDef, Kind, Store, TableDef, Value, column, key1, text};
 
 const ROUNDS: usize = 0; // tables are named by position in the schema
@@ -41,7 +43,9 @@ let schema = vec![
 ];
 
 let wait = Duration::from_secs(5);          // how long to wait for the lock
-Store::create("/var/lib/app/store", &schema, wait)?;     // once; open never creates
+// Once, when the program is installed. `open` never creates, and a second
+// `create` is refused.
+Store::create("/var/lib/app/store", &schema, wait)?;
 
 let (mut store, report) = Store::open("/var/lib/app/store", &schema, wait)?;
 // report.torn_bytes > 0 means a crash cut the last write short.
@@ -89,8 +93,10 @@ good snapshot overwritten at the next checkpoint.
   0.1.0 builds against it unchanged, and then only a file that is really
   missing still counts as empty.
 
-Also new: several processes can share a store; batches are numbered and carry
-the store's id, so a missing, repeated or foreign batch is noticed; `copy_to`
+Also new: several processes can share a store; batches are numbered and each
+names the one before it, so one that is missing, repeated, foreign or from a
+history that parted is noticed; a damaged length is no longer taken for a torn
+tail, which cut off every batch after it; `copy_to`
 makes a backup; `open_damaged` shows what comes before any damage.
 
 **Moving from 0.1.0:**
@@ -98,10 +104,22 @@ makes a backup; `open_damaged` shows what comes before any damage.
 1. Copy the store's directory. 0.1.0 can't read what the upgrade writes.
 2. Run `Store::upgrade(dir, &schema, wait)` once. Until then `open` answers
    `OldFormat`.
-3. `open` takes `&schema` and a wait, and no longer creates: call `create`.
-4. `commit` and `checkpoint` are on the `Writer` that `write` returns.
+3. Check the report it returns against what you expect. 0.1.0 wrote no snapshot
+   until its first checkpoint, so if one has been lost, the upgrade can't know:
+   `snapshot_rows` is 0 and only later records are there.
+4. A 0.1.0 store that never held a record has nothing to upgrade, and `open`
+   and `upgrade` refuse it. Delete it and call `create`.
+5. `open` takes `&schema` and a wait, and no longer creates: call `create`.
+6. `commit` and `checkpoint` are on the `Writer` that `write` returns.
    `Store::commit(&batch, wait)` does both steps for one batch. To keep others
    out for as long as the program runs, as 0.1.0 did, keep the `Writer`.
+7. `torn_bytes` in the report now says what is there; `open` cuts nothing off.
+
+If you use the pure functions: `recover_state` is gone (see `follow`, and
+`recover_old` for 0.1.0's files), `replay` borrows its effects and applies all
+or none, `snapshot_records` takes a `Stamp`, `load_snapshot` also returns the
+version and the stamp, and a log record is now what `encode_batch` makes, with
+`encode_effects` inside it.
 
 ## API
 
@@ -130,9 +148,10 @@ impl Store {
     pub fn create(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<Store, StoreError>
     pub fn open(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<(Store, OpenReport), StoreError>
     pub fn open_damaged(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<(Store, OpenReport), StoreError>
-    pub fn upgrade(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<(), StoreError>
+    pub fn upgrade(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<OpenReport, StoreError>
     pub fn state(&self) -> &State
     pub fn refresh(&mut self, wait: Duration) -> Result<Refreshed, StoreError>
+    pub fn take_news(&mut self) -> Refreshed
     pub fn write(&mut self, wait: Duration) -> Result<Writer<'_>, StoreError>
     pub fn commit(&mut self, batch: &Batch, wait: Duration) -> Result<(), StoreError>
     pub fn copy_to(&self, dir: &str, wait: Duration) -> Result<(), StoreError>
@@ -142,7 +161,7 @@ impl Store {
 }
 impl Writer<'_> {                    // holds the lock until dropped
     pub fn state(&self) -> &State
-    pub fn refreshed(&self) -> &Refreshed
+    pub fn take_news(&mut self) -> Refreshed
     pub fn commit(&mut self, batch: &Batch) -> Result<(), StoreError>
     pub fn checkpoint(&mut self) -> Result<(), StoreError>
     pub fn raise_ids(&mut self, table: usize, to: i64) -> Result<(), StoreError>
@@ -152,11 +171,13 @@ pub fn lock_shared(dir: &str, wait: Duration) -> Result<File, StoreError>
 pub fn last_writer(dir: &str) -> Option<u32>
 pub struct OpenReport { snapshot_rows: usize, batches: usize, torn_bytes: usize }
 pub struct Refreshed { effects: Vec<Effect>, reloaded: bool }
-pub struct Position { stamp: Stamp, number: u64, good: usize }
-pub struct Stamp { id: [u8; 16], generation: [u8; 16], number: u64 }
+pub struct Position { stamp: Stamp, number: u64, link: u32, last: usize, good: usize }
+pub struct Stamp { id: [u8; 16], generation: [u8; 16], number: u64, link: u32 }
 
 // Reads, #[total]
 impl State {
+    pub fn new(schema: &Vec<TableDef>) -> State
+    pub fn schema(&self) -> &Vec<TableDef>
     pub fn get(&self, table: usize, key: &[u8]) -> Result<Option<Vec<Value>>, StoreError>
     pub fn contains(&self, table: usize, key: &[u8]) -> Result<bool, StoreError>
     pub fn count(&self, table: usize) -> Result<usize, StoreError>
@@ -170,14 +191,14 @@ pub enum StoreError {
     NoSuchTable, NoSuchIndex, WrongArity, WrongType, NullNotAllowed,
     DuplicateKey, MissingKey, UniqueViolation, TooLarge, BadSchema,
     SchemaMismatch, Corrupt, Undecodable, Io(io::ErrorKind), Poisoned, Locked,
-    NoStore, Exists, OldFormat, WrongStore, Gap,
+    NoStore, Exists, OldFormat, WrongStore, Gap, Changed,
 }
 ```
 
 The pure core is public too, for tools and for anyone who wants different IO:
-`check_schema`, `check_record`, `record_key`, `apply_batch`, `revert`, `replay`,
+`check_schema`, `encode_schema`, `check_record`, `encode_key_part`, `record_key`, `apply_batch`, `revert`, `replay`,
 `encode_effects`, `decode_effects`, `encode_batch`, `decode_batch`,
-`snapshot_records`, `snapshot_stamp`, `load_snapshot`, `decide`, `follow` and
+`history_goes_on`, `snapshot_records`, `snapshot_stamp`, `load_snapshot`, `decide`, `follow` and
 `recover_old`, all `#[total]`.
 
 | Op | Key present | Key absent |
@@ -196,15 +217,22 @@ kind, `Null` only where the column allows it, and each unique index.
 nothing. The test suite cuts a four-op, three-table batch at every byte and
 checks that none of it survives.
 
-**Every batch has a number and the store's id.** The snapshot says which batch
-it ends with; the log must go on from there, one by one. A batch that is
-missing, repeated or from another store is refused (`Gap`, `WrongStore`)
-instead of quietly giving a wrong state. What this can't see is whole batches
-missing from the *end* of the log, unless the process had already read them.
+**Every batch has a number, the store's id, and the checksum of the batch before
+it.** The snapshot says which batch it ends with; the log must go on from there,
+one by one. A batch that is missing, repeated, from another store or from a copy
+whose history went another way is refused (`Gap`, `WrongStore`) instead of
+quietly giving a wrong state. What a fresh `open` can't see is whole batches
+missing from the *end* of the log. A process that had read them does see it.
 
-**Creating and opening are different calls.** `create` writes an empty log and
-then the snapshot, so a directory is a store exactly when it has a snapshot.
-`open` on anything else is an error and leaves the directory as it was.
+**Files put back under a running process are noticed.** Before it trusts its
+place in the log, `refresh` reads the last batch it knows again. If that is not
+there, or an older snapshot is, the answer is `Changed`: memory stays as it was,
+nothing is written, and the process has to open the store again.
+
+**Creating and opening are different calls.** `create` writes the snapshot and
+then an empty log. So a log without a snapshot always means the snapshot was
+lost, and neither `open` nor `create` takes it for "no store yet". `open` makes
+no store, whatever it finds; at most it adds the two lock files to one.
 
 **The log holds effects, not ops.** `Insert` and `Update` are checked against
 live state at commit, but what reaches the log is the result: "this key now holds
@@ -226,9 +254,11 @@ silently invisible forever, the trap rattle-journal's README describes.
 
 **Torn, corrupt and undecodable are three different answers.** A torn tail is
 the expected state after a power cut: `open` reports it as `torn_bytes`, and
-the next `write` cuts it off. A complete record whose checksum fails is `Corrupt`. A
+the next `write` cuts it off, once it has made sure that no later batch is in
+it. (A length is not covered by the checksum, so damage there makes the rest of
+the log look like one torn record.) A complete record whose checksum fails is `Corrupt`. A
 checksum-valid record that doesn't parse is `Undecodable`. Both make `open`
-refuse and leave every file exactly as found, because neither is a crash state
+refuse and leave every file exactly as found, because neither is normal after a crash
 and discarding what follows would destroy the evidence. The judgement lives in
 one total function, `decide`.
 
@@ -253,14 +283,21 @@ a waiting writer keeps it, so a stream of readers can't shut writers out. Each
 call says how long it will wait and then answers `Locked`. The kernel releases
 the locks of a process that dies.
 
-**Following is cheap.** `refresh` reads the snapshot's first record and the
-bytes appended since the last look. Each snapshot gets a random generation, so
-a process can tell "more was appended" from "the log was emptied and started
-again", and reads everything afresh in the second case. `Refreshed` says what
-changed, for a caller that keeps an index of its own.
+**Following is cheap.** `refresh` reads the snapshot's first record, the last
+batch already known, and the bytes appended since. Each snapshot gets a random
+generation, so a process can tell "more was appended" from "the log was emptied
+and started again", and reads everything afresh in the second case. `Refreshed`
+says what came in, for a caller that keeps an index of its own. What comes in
+during a call that fails, or during `Store::commit`, is kept for the next one.
+
+**A plain read can be ahead of the disk.** If a process is killed after writing a
+batch and before its fsync, others see the batch, but a power cut could still
+take it back. `write` syncs the log before it returns if anything new came in,
+so nothing is decided on such a batch.
 
 **Damage keeps what came before it.** `open` refuses a damaged log.
-`open_damaged` gives everything before the damage, and won't write. A process
+`open_damaged` gives everything before the damage, and won't write; `copy_to`
+then makes a good store of that. A process
 that meets damage while following keeps its state too. Nothing repairs a file
 in place, apart from cutting a torn tail.
 
