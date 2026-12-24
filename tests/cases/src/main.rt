@@ -228,6 +228,21 @@ fn add(s: &mut Store, title: &str) -> Result<i64, StoreError> {
     Ok(n)
 }
 
+/// The next round, and a post to go with it.
+#[unconfined]
+#[partial]
+fn add_both(s: &mut Store) -> Result<(), StoreError> {
+    let mut w = s.write(now())?;
+    let n = match w.state().next_id(ROUNDS)? {
+        Some(n) => n,
+        None => return Err(StoreError::TooLarge),
+    };
+    let mut b = Batch::new();
+    b.insert(ROUNDS, round(n, "tried", "takes"));
+    b.insert(POSTS, post(n, n, "a", "with it"));
+    w.commit(&b)
+}
+
 #[unconfined]
 #[partial]
 fn exists(path: &str) -> bool {
@@ -1171,6 +1186,22 @@ fn work(cmd: &str, dir: &str, n: u64) -> Result<bool, StoreError> {
                 w.checkpoint()?;
             }
         }
+        return Ok(true);
+    }
+    // Two tries to add one record, for a run in which an fsync is made to fail.
+    // Says how each went, and whether there is a new snapshot since.
+    if cmd == "retry" {
+        for _ in 0..2 {
+            let before = s.position().stamp.generation;
+            let how = match add_both(&mut s) {
+                Ok(()) => "saved",
+                Err(StoreError::Io(_)) => "io",
+                Err(_) => "other",
+            };
+            let fresh = if s.position().stamp.generation != before { "+snapshot" } else { "" };
+            print!("{}{} ", how, fresh);
+        }
+        println!("");
         return Ok(true);
     }
     // Add records until killed, saying each id once it is durable.

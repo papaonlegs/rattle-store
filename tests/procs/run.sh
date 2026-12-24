@@ -52,6 +52,23 @@ killed() {
   is $bad 0 "after 25 kill -9s in the middle of writes, every acknowledged record is there and at most one more"
   "$cases" expect "$d" "$have" >/dev/null; is $? 0 "and the ids have no holes ($have records)"
 }
+faults() { # made with strace: the nth fsync of the log fails, once or twice
+  if ! strace -V >/dev/null 2>&1; then echo "skip no strace, so no fsync can be made to fail"; return; fi
+  for t in "none:saved saved:7" "1:io saved+snapshot:6" "2:io saved:6" "2..3:io saved+snapshot:6"; do
+    when=${t%%:*}; want=${t#*:}; n=${want##*:}; want=${want%:*}; d=$top/fault$when
+    "$cases" create "$d" 0; "$cases" add "$d" 5
+    set -- -o "$top/trace$when" -P "$d/store.log" -e trace=fsync
+    [ "$when" = none ] || set -- "$@" -e inject=fsync:error=EIO:when=$when
+    is "$(strace "$@" "$cases" retry "$d" 0 | xargs)" "$want" "fsync $when of the log fails: $want"
+    is "$("$cases" expect "$d" "$n"; echo $?)" "$n
+0" "and every saved record is there"
+  done
+  mkdir "$top/here"; (cd "$top/here" && "$cases" create "" 0 && "$cases" add "" 2); [ -s "$top/here/store.snap" ]; ok $? "an empty folder name is the working directory"
+  "$cases" create "$top/a/b/c" 0; is "$("$cases" expect "$top/a/b/c" 0; echo $?)" "0
+0" "create makes several folders at once"
+  strace -o "$top/tr" -e trace=openat,fsync,rename,renameat2 "$cases" create "$top/x/y/z" 0
+  is "$(grep -c 'openat.*"[^"]*/\.\."' "$top/tr")" 3 "and syncs the folder above each of them"
+}
 gate() {
   d=$top/gate; "$cases" create "$d" 0
   "$cases" hold-read "$d" 1500 > "$top/held" & r=$!
@@ -73,6 +90,7 @@ upgrade() {
   # a snapshot with later batches in the log, which no 0.1 case leaves behind
   cp -r "$top/old/schema" "$top/old/both"; cp "$top/old/batch/store.log" "$top/old/both/store.log"
   cp -r "$top/old/schema" "$top/old/nolog"; rm "$top/old/nolog/store.log"
+  cp -r "$top/old/schema" "$top/unnamed"
   cp "$top/old/recover/store.log" "$top/old-recover.log"
   while read -r name want; do
     d=$top/old/$name
@@ -87,6 +105,7 @@ index 0 3 3 0 1
 both 1 1 0 1 6
 END
   is "$("$cases" posts "$top/old/recover" 0)" "2 10 a moved 3 10 a x " "record by record"
+  (cd "$top/unnamed" && "$cases" upgrade "" 0 && "$cases" total "" 0) >/dev/null; ok $? "upgrade takes an empty folder name too"
   # killed after the new snapshot and before the old log was emptied
   cp "$top/old-recover.log" "$top/old/recover/store.log"
   "$cases" total "$top/old/recover" 0 >/dev/null; is $? 4 "an upgrade cut short is still OldFormat"
@@ -96,7 +115,7 @@ END
   "$cases" upgrade "$top/old/checkpoint" 0 >/dev/null; is $? 6 "a damaged 0.1 snapshot is refused, not upgraded"
 }
 
-groups="in_process writers killed gate upgrade"
+groups="in_process writers killed faults gate upgrade"
 for g in $groups; do ( $g > "$top/$g.out" 2>&1; echo "$passes $fails" > "$top/$g.sum" ) & done; wait
 for g in $groups; do echo "== $g"; cat "$top/$g.out"; p=0; f=1; [ -s "$top/$g.sum" ] && read -r p f < "$top/$g.sum"; [ "$p$f" = 01 ] && echo "FAIL group $g did not finish"; passes=$((passes+p)); fails=$((fails+f)); done
 echo; if [ $fails = 0 ]; then echo "PASS --- $passes checks"; else echo "FAILED --- $fails of $((passes+fails)) checks"; exit 1; fi
