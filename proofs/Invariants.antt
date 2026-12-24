@@ -6,7 +6,7 @@ from Rattle.rattle_store.crate.given {𝓁} use
     check_record-given, row_lower_bound-given, entry_lower_bound-given, value_lower_bound-given,
     raw_set-given, impl-State-scan-given, impl-State-scan_back-given, impl-State-lookup-given,
     unique_clash-given, restore-given, take_bytes-given, take_row-given, decode_effects-given,
-    snapshot_records-given, rebuild_indexes-given, index_entries-given, load_snapshot-given
+    snapshot_records-given, rebuild_indexes-given, take_16-given, history_goes_on-given, old_history_goes_on-given, index_entries-given, load_snapshot-given
 
 -- Every loop here needs only bounds and a measure: the pure core is proved
 -- total and panic-free, not functionally correct, and these say no more than
@@ -126,4 +126,22 @@ load_snapshot = record {
   loop-r-measure = λ now. length now.records - now.r;
   loop-j = λ now. now.j ≤ now.tables;
   loop-j-measure = λ now. now.tables - now.j;
+}
+
+abbrev pub take_16 : take_16-given
+take_16 = record {
+  loop-i = λ now. now.i ≤ 16;
+  loop-i-measure = λ now. 16 - now.i;
+}
+
+abbrev pub history_goes_on : history_goes_on-given
+history_goes_on = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.tail - now.at;
+}
+
+abbrev pub old_history_goes_on : old_history_goes_on-given
+old_history_goes_on = record {
+  loop-at = λ now. ⊤;
+  loop-at-measure = λ now. length now.tail - now.at;
 }

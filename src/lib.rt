@@ -30,12 +30,14 @@ use core::cmp::Ordering;
 use std::fs;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
+use std::io::{Read, Seek, SeekFrom};
 use std::string::String;
+use std::time::{Duration, Instant};
 use std::vec::Vec;
 
 use rattle_journal::{
-    HEADER_LEN, MAX_RECORD, Recovered, Stopped, append, checkpoint, frame_all, read_log,
-    truncate_to,
+    HEADER_LEN, MAX_RECORD, Recovered, Stopped, append, checkpoint, crc32c, frame_all, read_first,
+    read_from, recover, sync_dir, truncate_to, write_atomically,
 };
 
 // ===========================================================================
@@ -181,8 +183,25 @@ pub enum StoreError {
     Io(io::ErrorKind),
     /// An earlier IO failure left the on-disk length unknown; reopen the store.
     Poisoned,
-    /// Another `Store` holds this directory open.
+    /// The directory's lock was not free within the time allowed.
     Locked,
+    /// There is no store in this directory. Opening never makes one.
+    NoStore,
+    /// `create` or `copy_to` found a store, or part of one, already there.
+    Exists,
+    /// The files were written by version 0.1; see `Store::upgrade`.
+    OldFormat,
+    /// The directory now holds a different store than the one that was opened,
+    /// or a log that belongs to another store.
+    WrongStore,
+    /// The log does not run on from the snapshot, batch by batch: a write is
+    /// missing or out of place, or belongs to another copy's history. As
+    /// alarming as `Corrupt`.
+    Gap,
+    /// The store no longer holds what this process read from it: its files
+    /// were put back from a copy, or cut short. Nothing in memory has changed.
+    /// Open it again to go on from what is there now.
+    Changed,
 }
 
 /// Wider limits than any real schema, so that table and column numbers always
@@ -951,20 +970,19 @@ pub fn revert(state: &mut State, applied: Applied) {
     restore(state, undo, &seqs);
 }
 
-/// Apply logged effects during recovery. Records are checked against the
-/// schema, so a log from a different schema is refused rather than loaded;
-/// keys are recomputed and must match, so a damaged key cannot slip a record
-/// into the wrong place.
+/// Check logged effects against the schema, so a log from a different schema
+/// is refused rather than loaded; keys are recomputed and must match, so a
+/// damaged key cannot slip a record into the wrong place.
 #[total]
-pub fn replay(state: &mut State, effects: Vec<Effect>) -> Result<(), StoreError> {
+fn check_effects(schema: &Vec<TableDef>, effects: &Vec<Effect>) -> Result<(), StoreError> {
     for e in effects.iter() {
         match e {
             Effect::Set(t, row) => {
                 let t = *t;
-                if t >= state.tables.len() || t >= state.schema.len() {
+                if t >= schema.len() {
                     return Err(StoreError::SchemaMismatch);
                 }
-                let def = &state.schema[t];
+                let def = &schema[t];
                 match check_record(def, &row.fields) {
                     Ok(()) => {}
                     Err(_) => return Err(StoreError::SchemaMismatch),
@@ -972,16 +990,36 @@ pub fn replay(state: &mut State, effects: Vec<Effect>) -> Result<(), StoreError>
                 if record_key(def, &row.fields) != row.key {
                     return Err(StoreError::Undecodable);
                 }
-                let table = &mut state.tables[t];
-                let _old = raw_set(table, row.key.as_slice(), Some(row.fields.clone()));
-                bump_seq(def, table, &row.fields);
+            }
+            Effect::Remove(t, _) => {
+                if *t >= schema.len() {
+                    return Err(StoreError::SchemaMismatch);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply logged effects, all of them or, if any does not fit the schema, none.
+#[total]
+pub fn replay(state: &mut State, effects: &Vec<Effect>) -> Result<(), StoreError> {
+    check_effects(&state.schema, effects)?;
+    for e in effects.iter() {
+        match e {
+            Effect::Set(t, row) => {
+                let t = *t;
+                if t < state.tables.len() && t < state.schema.len() {
+                    let table = &mut state.tables[t];
+                    let _old = raw_set(table, row.key.as_slice(), Some(row.fields.clone()));
+                    bump_seq(&state.schema[t], table, &row.fields);
+                }
             }
             Effect::Remove(t, k) => {
                 let t = *t;
-                if t >= state.tables.len() {
-                    return Err(StoreError::SchemaMismatch);
+                if t < state.tables.len() {
+                    let _old = raw_set(&mut state.tables[t], k.as_slice(), None);
                 }
-                let _old = raw_set(&mut state.tables[t], k.as_slice(), None);
             }
         }
     }
@@ -1001,11 +1039,13 @@ pub fn replay(state: &mut State, effects: Vec<Effect>) -> Result<(), StoreError>
 // refuses, so a masked length never reaches the disk.
 // ===========================================================================
 
-const BATCH_MAGIC: u8 = 0x42; // 'B'
+const BATCH_MAGIC: u8 = 0x42; // 'B', a batch's effects; in 0.1, the whole record
+const NUMBERED_MAGIC: u8 = 0x4e; // 'N', store id and number, then the effects
 const SNAP_HEAD: u8 = 0x53; // 'S'
 const SNAP_ROW: u8 = 0x52; // 'R'
 const SNAP_END: u8 = 0x45; // 'E'
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
+const OLD_FORMAT: u32 = 1;
 const EFFECT_SET: u8 = 1;
 const EFFECT_REMOVE: u8 = 2;
 
@@ -1053,7 +1093,132 @@ fn push_row(out: &mut Vec<u8>, table: usize, row: &Row) {
     }
 }
 
-/// The journal payload for a batch's effects.
+/// Which store, and which snapshot of it, a file belongs to.
+///
+/// `id` is chosen at random when a store is created and never changes.
+/// `generation` is chosen at random each time a snapshot is written, so a
+/// process that follows the log can tell "more was appended" from "the log was
+/// emptied and started again". `number` is the last batch the snapshot holds,
+/// and `link` that batch's checksum, which the next batch must name.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stamp {
+    pub id: [u8; 16],
+    pub generation: [u8; 16],
+    pub number: u64,
+    pub link: u32,
+}
+
+#[total]
+fn take_16(buf: &[u8], at: &mut usize) -> Option<[u8; 16]> {
+    let mut out: [u8; 16] = [0; 16];
+    let mut i: usize = 0;
+    while i < 16 {
+        out[i] = take_u8(buf, at)?;
+        i += 1;
+    }
+    Some(out)
+}
+
+/// A snapshot header up to its stamp: the format version, and the stamp, which
+/// 0.1's snapshots do not have.
+#[total]
+fn take_head(head: &[u8], at: &mut usize) -> Option<(u32, Stamp)> {
+    if take_u8(head, at)? != SNAP_HEAD {
+        return None;
+    }
+    let version = take_u32(head, at)?;
+    if version == OLD_FORMAT {
+        return Some((version, Stamp { id: [0; 16], generation: [0; 16], number: 0, link: 0 }));
+    }
+    if version != FORMAT_VERSION {
+        return None;
+    }
+    let id = take_16(head, at)?;
+    let generation = take_16(head, at)?;
+    let number = take_u64(head, at)?;
+    let link = take_u32(head, at)?;
+    Some((version, Stamp { id: id, generation: generation, number: number, link: link }))
+}
+
+/// The stamp in a snapshot's first record. `OldFormat` for one from 0.1.
+#[total]
+pub fn snapshot_stamp(head: &[u8]) -> Result<Stamp, StoreError> {
+    let mut at: usize = 0;
+    match take_head(head, &mut at) {
+        Some((version, stamp)) => {
+            if version == OLD_FORMAT {
+                Err(StoreError::OldFormat)
+            } else {
+                Ok(stamp)
+            }
+        }
+        None => Err(StoreError::Undecodable),
+    }
+}
+
+/// A batch as the log holds it.
+#[derive(Drop, Clone, PartialEq, Eq, Debug)]
+pub struct Numbered {
+    /// The store it belongs to.
+    pub id: [u8; 16],
+    /// Its place in the store's history, counting from 1.
+    pub number: u64,
+    /// The checksum of the batch before it, so that two histories that parted
+    /// can't be spliced; 0 for the first.
+    pub after: u32,
+    pub effects: Vec<Effect>,
+}
+
+/// The journal payload for a numbered batch.
+#[total]
+pub fn encode_batch(id: &[u8; 16], number: u64, after: u32, effects: &Vec<Effect>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(NUMBERED_MAGIC);
+    out.extend_from_slice(id);
+    push_u64(&mut out, number);
+    push_u32(&mut out, after);
+    out.extend_from_slice(encode_effects(effects).as_slice());
+    out
+}
+
+/// Parse a numbered batch.
+#[total]
+pub fn decode_batch(buf: &[u8]) -> Option<Numbered> {
+    let mut at: usize = 0;
+    if take_u8(buf, &mut at)? != NUMBERED_MAGIC {
+        return None;
+    }
+    let id = take_16(buf, &mut at)?;
+    let number = take_u64(buf, &mut at)?;
+    let after = take_u32(buf, &mut at)?;
+    let effects = decode_effects(buf.get(at..)?)?;
+    Some(Numbered { id: id, number: number, after: after, effects: effects })
+}
+
+/// Whether a batch of this store starts anywhere in a torn tail but at its
+/// front. A crash cuts short one batch, the last, so if one follows, the length
+/// in front is damaged and the tail is history that must not be cut off.
+#[total]
+pub fn history_goes_on(tail: &[u8], id: &[u8; 16]) -> bool {
+    // The first batch's own mark is right after its frame's header.
+    let mut at: usize = HEADER_LEN + 1;
+    while at < tail.len() {
+        if tail[at] == NUMBERED_MAGIC {
+            match tail.get(at + 1..) {
+                Some(rest) => {
+                    if rest.starts_with(id) {
+                        return true;
+                    }
+                }
+                None => {}
+            }
+        }
+        at += 1;
+    }
+    false
+}
+
+/// The bytes of a batch's effects.
 #[total]
 pub fn encode_effects(effects: &Vec<Effect>) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
@@ -1221,15 +1386,19 @@ pub fn encode_schema(schema: &Vec<TableDef>) -> Vec<u8> {
     out
 }
 
-/// A snapshot as journal records: a header naming the format, schema and
+/// A snapshot as journal records: a header naming the format, stamp, schema and
 /// sequences; one record per row; and a trailer with the row count, so that a
 /// snapshot missing its end is recognised as incomplete.
 #[total]
-pub fn snapshot_records(state: &State) -> Vec<Vec<u8>> {
+pub fn snapshot_records(state: &State, stamp: &Stamp) -> Vec<Vec<u8>> {
     let mut records: Vec<Vec<u8>> = Vec::new();
     let mut head: Vec<u8> = Vec::new();
     head.push(SNAP_HEAD);
     push_u32(&mut head, FORMAT_VERSION);
+    head.extend_from_slice(&stamp.id);
+    head.extend_from_slice(&stamp.generation);
+    push_u64(&mut head, stamp.number);
+    push_u32(&mut head, stamp.link);
     push_bytes(&mut head, encode_schema(&state.schema).as_slice());
     push_len(&mut head, state.tables.len());
     let mut t: usize = 0;
@@ -1288,33 +1457,26 @@ fn index_entries(rows: &Vec<Row>, c: usize) -> Vec<Entry> {
     entries
 }
 
-/// Load a snapshot's records into a fresh state. An empty list is no snapshot
-/// at all, which is an empty store. Rows must arrive in strictly increasing key
-/// order per table, as they were written; anything else is `Undecodable`.
+/// Load a snapshot's records into a fresh state, with the format version it was
+/// written in and its stamp. Rows must arrive in strictly increasing key order
+/// per table, as they were written; anything else is `Undecodable`, and so is a
+/// snapshot with no records at all.
 #[total]
-pub fn load_snapshot(schema: &Vec<TableDef>, records: &Vec<Vec<u8>>) -> Result<State, StoreError> {
+pub fn load_snapshot(
+    schema: &Vec<TableDef>,
+    records: &Vec<Vec<u8>>,
+) -> Result<(State, u32, Stamp), StoreError> {
     let mut state = State::new(schema);
     if records.len() == 0 {
-        return Ok(state);
+        return Err(StoreError::Undecodable);
     }
     // Header.
     let head = records[0].as_slice();
     let mut at: usize = 0;
-    let ok_head = match take_u8(head, &mut at) {
-        Some(b) => b == SNAP_HEAD,
-        None => false,
-    };
-    if !ok_head {
-        return Err(StoreError::Undecodable);
-    }
-    match take_u32(head, &mut at) {
-        Some(v) => {
-            if v != FORMAT_VERSION {
-                return Err(StoreError::Undecodable);
-            }
-        }
+    let (version, stamp) = match take_head(head, &mut at) {
+        Some(x) => x,
         None => return Err(StoreError::Undecodable),
-    }
+    };
     match take_bytes(head, &mut at) {
         Some(s) => {
             if s != encode_schema(schema) {
@@ -1414,7 +1576,7 @@ pub fn load_snapshot(schema: &Vec<TableDef>, records: &Vec<Vec<u8>>) -> Result<S
         }
         j += 1;
     }
-    Ok(state)
+    Ok((state, version, stamp))
 }
 
 // ===========================================================================
@@ -1444,6 +1606,212 @@ pub fn decide(stopped: &Stopped) -> Decision {
     }
 }
 
+/// The same question for a log written by 0.1, whose batches carry no store id:
+/// whether a whole batch, checksum and all, starts anywhere in a torn tail but
+/// at its front.
+#[total]
+pub fn old_history_goes_on(tail: &[u8]) -> bool {
+    let mut at: usize = 1;
+    while at < tail.len() {
+        match tail.get(at..) {
+            Some(rest) => {
+                if rest.len() > HEADER_LEN && rest[HEADER_LEN] == BATCH_MAGIC {
+                    match recover(rest).records.first() {
+                        Some(rec) => {
+                            if decode_effects(rec.as_slice()).is_some() {
+                                return true;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            None => {}
+        }
+        at += 1;
+    }
+    false
+}
+
+/// Rebuild the state a 0.1 store held, from its snapshot's records (none if it
+/// never wrote one) and its recovered log. Used only by `Store::upgrade`.
+#[total]
+pub fn recover_old(
+    schema: &Vec<TableDef>,
+    snapshot: &Vec<Vec<u8>>,
+    log: &Recovered,
+) -> Result<State, StoreError> {
+    match decide(&log.stopped) {
+        Decision::Refuse => return Err(StoreError::Corrupt),
+        _ => {}
+    }
+    let mut state = State::new(schema);
+    if snapshot.len() > 0 {
+        let (loaded, version, _) = load_snapshot(schema, snapshot)?;
+        if version != OLD_FORMAT {
+            return Err(StoreError::Undecodable);
+        }
+        state = loaded;
+    }
+    for rec in log.records.iter() {
+        match decode_effects(rec.as_slice()) {
+            Some(effects) => replay(&mut state, &effects)?,
+            None => return Err(StoreError::Undecodable),
+        }
+    }
+    Ok(state)
+}
+
+/// How far a process has read a store: the snapshot it started from, the last
+/// batch it applied with its checksum, and where in the log that batch starts
+/// and ends. The two are equal if there is none since the snapshot.
+#[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Position {
+    pub stamp: Stamp,
+    pub number: u64,
+    pub link: u32,
+    pub last: usize,
+    pub good: usize,
+}
+
+/// The position just after a snapshot.
+#[total]
+fn after_snapshot(stamp: Stamp) -> Position {
+    Position { stamp: stamp, number: stamp.number, link: stamp.link, last: 0, good: 0 }
+}
+
+/// Whether what is on disk went another way than what this process had read, as
+/// far as the files still tell. If the new snapshot is already past the last
+/// batch known here, they don't.
+#[total]
+fn parted(was: &Position, now: &Position, records: &Vec<Vec<u8>>) -> bool {
+    if now.number <= was.number {
+        return now.number < was.number || now.link != was.link;
+    }
+    if now.stamp.number == was.number {
+        return now.stamp.link != was.link;
+    }
+    for rec in records.iter() {
+        match decode_batch(rec.as_slice()) {
+            Some(b) => {
+                if b.number > was.number && b.number - 1 == was.number {
+                    return b.after != was.link;
+                }
+            }
+            None => {}
+        }
+    }
+    false
+}
+
+/// Take one log record: `Some(effects)` if it was applied, `None` if the
+/// snapshot already holds it. On an error neither the state nor the position
+/// has changed.
+///
+/// A crash between writing a snapshot and emptying the log leaves batches the
+/// snapshot already holds. They can only come before anything newer. After
+/// them, every batch must be one past the last and name its checksum.
+#[total]
+fn follow_one(state: &mut State, pos: &mut Position, rec: &[u8]) -> Result<Option<Vec<Effect>>, StoreError> {
+    let Numbered { id, number, after, effects } = match decode_batch(rec) {
+        Some(x) => x,
+        None => {
+            return match rec.first() {
+                Some(&b) => {
+                    if b == BATCH_MAGIC {
+                        Err(StoreError::OldFormat)
+                    } else {
+                        Err(StoreError::Undecodable)
+                    }
+                }
+                None => Err(StoreError::Undecodable),
+            };
+        }
+    };
+    if id != pos.stamp.id {
+        return Err(StoreError::WrongStore);
+    }
+    let link = crc32c(rec);
+    let start = pos.good;
+    let end = start.saturating_add(HEADER_LEN).saturating_add(rec.len());
+    if number <= pos.stamp.number && pos.number == pos.stamp.number {
+        if number == pos.stamp.number {
+            if link != pos.stamp.link {
+                return Err(StoreError::Gap);
+            }
+            pos.last = start;
+        } else {
+            pos.last = end;
+        }
+        pos.good = end;
+        return Ok(None);
+    }
+    if pos.number == u64::MAX || number != pos.number + 1 || after != pos.link {
+        return Err(StoreError::Gap);
+    }
+    replay(state, &effects)?;
+    pos.number = number;
+    pos.link = link;
+    pos.last = start;
+    pos.good = end;
+    Ok(Some(effects))
+}
+
+/// What reading a stretch of log did.
+#[derive(Drop)]
+pub struct Followed {
+    /// Batches applied.
+    pub batches: usize,
+    /// Their effects in order, if they were asked for.
+    pub effects: Vec<Effect>,
+    /// Why reading stopped short, if it did. Everything before that point has
+    /// been applied, and the position is just before it.
+    pub damage: Option<StoreError>,
+}
+
+/// Apply a stretch of log that starts at `pos.good`. This is the whole of
+/// recovery's judgement; the shell only reads files, locks and truncates.
+#[total]
+pub fn follow(state: &mut State, pos: &mut Position, log: &Recovered, keep: bool) -> Followed {
+    let mut batches: usize = 0;
+    let mut kept: Vec<Effect> = Vec::new();
+    for rec in log.records.iter() {
+        match follow_one(state, pos, rec.as_slice()) {
+            Ok(Some(mut effects)) => {
+                batches = batches.saturating_add(1);
+                if keep {
+                    kept.append(&mut effects);
+                }
+            }
+            Ok(None) => {}
+            Err(why) => return Followed { batches: batches, effects: kept, damage: Some(why) },
+        }
+    }
+    let damage = if decide(&log.stopped) == Decision::Refuse {
+        Some(StoreError::Corrupt)
+    } else if pos.good != log.good_bytes {
+        // Every batch is one plain frame, so the lengths must add up.
+        Some(StoreError::Undecodable)
+    } else {
+        None
+    };
+    Followed { batches: batches, effects: kept, damage: damage }
+}
+
+// ===========================================================================
+// The IO shell. Not total: every function here may block in a syscall.
+// Correctness rests on rattle-journal's recipe and on the kernel honouring
+// fsync and flock. Files, all in one directory:
+//
+//   store.snap       the last snapshot, replaced atomically; a store exists
+//                    exactly when this file does
+//   store.log        the journal: one record per batch since that snapshot
+//   store.snap.new   scratch for the replacement
+//   store.lock       locked for writing by one process, or for reading by many
+//   store.gate       held for a moment on the way to store.lock, so readers
+//                    queue behind a waiting writer instead of starving it
+// ===========================================================================
+
 /// What opening a store found.
 #[derive(Drop, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct OpenReport {
@@ -1451,60 +1819,56 @@ pub struct OpenReport {
     pub snapshot_rows: usize,
     /// Batches replayed from the log.
     pub batches: usize,
-    /// Bytes of torn tail cut from the log; zero after a clean shutdown.
+    /// Bytes of torn tail after the last whole batch; zero after a clean
+    /// shutdown. Opening leaves them; the next `write` cuts them off.
     pub torn_bytes: usize,
 }
 
-/// Rebuild state from a snapshot's records and a recovered log. This is the
-/// whole of recovery's judgement; the shell only reads files and truncates.
-#[total]
-pub fn recover_state(
-    schema: &Vec<TableDef>,
-    snapshot: &Vec<Vec<u8>>,
-    log: &Recovered,
-) -> Result<(State, usize), StoreError> {
-    match decide(&log.stopped) {
-        Decision::Refuse => return Err(StoreError::Corrupt),
-        _ => {}
-    }
-    let mut state = load_snapshot(schema, snapshot)?;
-    let mut batches: usize = 0;
-    for rec in log.records.iter() {
-        let effects = match decode_effects(rec.as_slice()) {
-            Some(e) => e,
-            None => return Err(StoreError::Undecodable),
-        };
-        replay(&mut state, effects)?;
-        batches = batches.saturating_add(1);
-    }
-    Ok((state, batches))
+/// What has come in from other processes since the caller was last told, for a
+/// caller that keeps something of its own, such as an index, in step.
+///
+/// Nothing is lost if a call fails or its answer has no room for this: it is
+/// kept until `refresh` or `take_news` hands it over.
+#[derive(Drop)]
+pub struct Refreshed {
+    /// The effects of every batch, in order. A batch of the caller's own can be
+    /// among them, if it committed before it had taken older news.
+    pub effects: Vec<Effect>,
+    /// The state was loaded again from a new snapshot, or more came in than is
+    /// worth keeping: `effects` does not tell the whole story, and anything
+    /// derived must be rebuilt from the state.
+    pub reloaded: bool,
 }
 
-// ===========================================================================
-// The IO shell. Not total: every function here may block in a syscall.
-// Correctness rests on rattle-journal's recipe and on the kernel honouring
-// fsync. Files, all in one directory:
-//
-//   store.log        the journal: one record per committed batch
-//   store.snap       the last checkpoint, replaced atomically
-//   store.snap.new   scratch for the replacement
-//   store.lock       held exclusively while the store is open
-// ===========================================================================
+/// More news than this, counted as bytes of log, is not kept one by one.
+const MAX_NEWS: usize = 4 * 1024 * 1024;
 
-/// An open store. Reads go through `state()`; writes through `commit`.
+#[total]
+fn no_news() -> Refreshed {
+    Refreshed { effects: Vec::new(), reloaded: false }
+}
+
+#[total]
+fn add_news(news: &mut Refreshed, size: &mut usize, mut effects: Vec<Effect>, bytes: usize) {
+    if news.reloaded {
+        return;
+    }
+    news.effects.append(&mut effects);
+    *size = (*size).saturating_add(bytes);
+    if *size > MAX_NEWS {
+        *news = Refreshed { effects: Vec::new(), reloaded: true };
+        *size = 0;
+    }
+}
+
 #[derive(Drop)]
-#[partial]
-pub struct Store {
-    state: State,
+struct Paths {
     dir: String,
     log: String,
     snap: String,
     scratch: String,
-    /// Bytes of the log known to be whole, so a failed append can be cut back.
-    good: usize,
-    /// Set when an IO failure leaves the log's length unknown.
-    poisoned: bool,
-    _lock: File,
+    lock: String,
+    gate: String,
 }
 
 #[partial]
@@ -1519,123 +1883,701 @@ fn join(dir: &str, name: &str) -> String {
 
 #[partial]
 #[unconfined]
+fn paths_in(dir: &str) -> Paths {
+    let mut d = String::new();
+    d.push_str(dir);
+    Paths {
+        dir: d,
+        log: join(dir, "store.log"),
+        snap: join(dir, "store.snap"),
+        scratch: join(dir, "store.snap.new"),
+        lock: join(dir, "store.lock"),
+        gate: join(dir, "store.gate"),
+    }
+}
+
+#[partial]
+#[unconfined]
 fn io_err(e: io::Error) -> StoreError {
     StoreError::Io(e.kind())
 }
 
-/// Take the directory's lock without waiting. rattle-journal's
-/// `lock_exclusive` blocks until the lock is free, which for an `open` call
-/// means hanging forever behind a process that is not going to let go; a
-/// second opener should be told, not parked.
+/// The length of a file, or `None` if there is no such file.
 #[partial]
 #[unconfined]
-fn lock_dir(dir: &str) -> Result<File, StoreError> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .open(join(dir, "store.lock").as_str())
-        .map_err(io_err)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(StoreError::Locked),
-        Err(TryLockError::Error(e)) => Err(io_err(e)),
+fn len_of(path: &str) -> Result<Option<u64>, StoreError> {
+    match fs::metadata(path) {
+        Ok(m) => Ok(Some(m.len())),
+        Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(None)
+            } else {
+                Err(io_err(e))
+            }
+        }
     }
 }
 
+#[partial]
+#[unconfined]
+fn random_16() -> Result<[u8; 16], StoreError> {
+    let mut file = File::open("/dev/urandom").map_err(io_err)?;
+    let mut out: [u8; 16] = [0; 16];
+    file.read_exact(&mut out).map_err(io_err)?;
+    Ok(out)
+}
+
+/// A lock file, made if it is missing. Opened for reading, which is all that
+/// `flock` needs, so a reader needs no write permission on the store.
+#[partial]
+#[unconfined]
+fn lock_file(path: &str) -> Result<File, StoreError> {
+    match File::open(path) {
+        Ok(f) => Ok(f),
+        Err(e) => {
+            if e.kind() == io::ErrorKind::NotFound {
+                OpenOptions::new().write(true).create(true).open(path).map_err(io_err)
+            } else {
+                Err(io_err(e))
+            }
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn lock_within(file: &File, exclusive: bool, start: &Instant, wait: Duration) -> Result<(), StoreError> {
+    let mut pause: u64 = 1;
+    loop {
+        let got = if exclusive { file.try_lock() } else { file.try_lock_shared() };
+        match got {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) => return Err(io_err(e)),
+        }
+        if start.elapsed() >= wait {
+            return Err(StoreError::Locked);
+        }
+        std::thread::try_sleep(Duration::from_millis(pause)).map_err(io_err)?;
+        pause = if pause < 16 { pause * 2 } else { 20 };
+    }
+}
+
+/// Take the store's lock, waiting at most `wait`. Everyone passes the gate, and
+/// a writer keeps it while it waits for readers to leave, so new readers queue
+/// behind it. The kernel releases both when a process dies.
+#[partial]
+#[unconfined]
+fn take_lock(paths: &Paths, exclusive: bool, wait: Duration) -> Result<File, StoreError> {
+    let start = Instant::now();
+    let gate = lock_file(paths.gate.as_str())?;
+    lock_within(&gate, true, &start, wait)?;
+    let main = lock_file(paths.lock.as_str())?;
+    lock_within(&main, exclusive, &start, wait)?;
+    if exclusive {
+        // For `last_writer` only; nothing depends on it.
+        let _ = fs::write(paths.lock.as_str(), format!("{}", std::process::id()).as_bytes());
+    }
+    Ok(main)
+}
+
+/// The process that last took this store for writing, for a "busy, held by"
+/// message after `Locked`. It may have finished since, and a reader may be what
+/// holds the lock now.
+#[partial]
+#[unconfined]
+pub fn last_writer(dir: &str) -> Option<u32> {
+    match fs::read_to_string(join(dir, "store.lock").as_str()) {
+        Ok(s) => match s.as_str().parse::<u32>() {
+            Ok(n) => Some(n),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// Hold a store still for reading, for example to copy its files. Writers wait
+/// until the returned file is dropped. Don't `open`, `refresh` or `write` the
+/// same store meanwhile: a waiting writer would keep that call out while this
+/// lock keeps the writer out, until one of them gives up as `Locked`.
+///
+/// To put such a copy back, stop every process that uses the store first. Those
+/// that don't stop will answer `Changed`. `copy_to` is the better backup.
+#[partial]
+#[unconfined]
+pub fn lock_shared(dir: &str, wait: Duration) -> Result<File, StoreError> {
+    let paths = paths_in(dir);
+    present(&paths)?;
+    take_lock(&paths, false, wait)
+}
+
+/// Refuse a directory that holds no store, before touching anything in it, and
+/// say which kind of "no store" it is. A log without a snapshot is never "no
+/// store": `create` writes the snapshot first, so one has been lost.
+#[partial]
+#[unconfined]
+fn present(paths: &Paths) -> Result<(), StoreError> {
+    if len_of(paths.snap.as_str())?.is_some() {
+        return Ok(());
+    }
+    if len_of(paths.log.as_str())?.is_none() {
+        return Err(StoreError::NoStore);
+    }
+    // This runs without the lock, so a `create` may have finished in between.
+    if len_of(paths.snap.as_str())?.is_some() {
+        return Ok(());
+    }
+    match read_first(paths.log.as_str()).map_err(io_err)? {
+        Some(rec) => match rec.first() {
+            Some(&b) => {
+                if b == BATCH_MAGIC {
+                    // 0.1 wrote no snapshot until the first checkpoint.
+                    Err(StoreError::OldFormat)
+                } else {
+                    Err(StoreError::Undecodable)
+                }
+            }
+            None => Err(StoreError::Undecodable),
+        },
+        None => Err(StoreError::Undecodable),
+    }
+}
+
+/// How many torn bytes follow the last whole batch, or `Corrupt` if they are
+/// not torn: later batches are among them.
+#[partial]
+#[unconfined]
+fn look_at_tail(paths: &Paths, pos: &Position) -> Result<(usize, Option<StoreError>), StoreError> {
+    let mut file = File::open(paths.log.as_str()).map_err(io_err)?;
+    let _at = file.seek(SeekFrom::Start(pos.good as u64)).map_err(io_err)?;
+    let mut tail: Vec<u8> = Vec::new();
+    let _n = file.read_to_end(&mut tail).map_err(io_err)?;
+    if history_goes_on(tail.as_slice(), &pos.stamp.id) {
+        Ok((0, Some(StoreError::Corrupt)))
+    } else {
+        Ok((tail.len(), None))
+    }
+}
+
+/// Everything a full read of the files yields.
+#[derive(Drop)]
+struct Loaded {
+    state: State,
+    pos: Position,
+    report: OpenReport,
+    damage: Option<StoreError>,
+}
+
+/// Read a store from its files. The caller holds the lock. An unusable snapshot
+/// is an error; damage in the log is reported beside the state before it.
+#[partial]
+#[unconfined]
+fn load(paths: &Paths, schema: &Vec<TableDef>) -> Result<Loaded, StoreError> {
+    let snapshot = read_from(paths.snap.as_str(), 0).map_err(io_err)?;
+    if snapshot.stopped != Stopped::Clean {
+        // A snapshot is replaced by rename, never appended to, so it has no
+        // legitimate torn state.
+        return Err(StoreError::Undecodable);
+    }
+    let (state, version, stamp) = load_snapshot(schema, &snapshot.records)?;
+    if version != FORMAT_VERSION {
+        return Err(StoreError::OldFormat);
+    }
+    let mut state = state;
+    // Every record but the header and the trailer is a row.
+    let rows = snapshot.records.len().saturating_sub(2);
+    let mut pos = after_snapshot(stamp);
+    let mut batches: usize = 0;
+    let mut torn: usize = 0;
+    let damage = match read_from(paths.log.as_str(), 0) {
+        Ok(recovered) => {
+            let f = follow(&mut state, &mut pos, &recovered, false);
+            batches = f.batches;
+            if f.damage == None && recovered.stopped == Stopped::TornTail {
+                let (n, damage) = look_at_tail(paths, &pos)?;
+                torn = n;
+                damage
+            } else {
+                f.damage
+            }
+        }
+        // `create` ends by making the log, so a store without one has lost it
+        // (or its `create` was cut short, and it never held anything).
+        Err(e) => Some(io_err(e)),
+    };
+    Ok(Loaded {
+        state: state,
+        pos: pos,
+        report: OpenReport { snapshot_rows: rows, batches: batches, torn_bytes: torn },
+        damage: damage,
+    })
+}
+
+/// Write a new store: the snapshot, whose arrival makes the directory a store,
+/// and then an empty log. In this order a log without a snapshot can only mean
+/// that the snapshot was lost.
+#[partial]
+#[unconfined]
+fn write_new(
+    dir: &str,
+    state: &State,
+    id: [u8; 16],
+    number: u64,
+    link: u32,
+    wait: Duration,
+) -> Result<Position, StoreError> {
+    let there = fs::metadata(dir).is_ok();
+    fs::create_dir_all(dir).map_err(io_err)?;
+    // The directory's own entry may be new and has to be synced too. Opened
+    // now, so that a failure comes before anything is made. A directory that
+    // was made for us, under a parent we may not read, is its maker's to sync.
+    let parent = match File::open(join(dir, "..").as_str()) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            if there && e.kind() == io::ErrorKind::PermissionDenied {
+                None
+            } else {
+                return Err(io_err(e));
+            }
+        }
+    };
+    let paths = paths_in(dir);
+    let _lock = take_lock(&paths, true, wait)?;
+    if len_of(paths.snap.as_str())?.is_some() || len_of(paths.log.as_str())?.is_some() {
+        return Err(StoreError::Exists);
+    }
+    let stamp = Stamp { id: id, generation: random_16()?, number: number, link: link };
+    let bytes = match frame_all(&snapshot_records(state, &stamp)) {
+        Some(b) => b,
+        None => return Err(StoreError::TooLarge),
+    };
+    write_atomically(paths.snap.as_str(), paths.scratch.as_str(), dir, bytes.as_slice()).map_err(io_err)?;
+    {
+        let log = File::create(paths.log.as_str()).map_err(io_err)?;
+        log.sync_all().map_err(io_err)?;
+    }
+    sync_dir(dir).map_err(io_err)?;
+    match parent {
+        Some(f) => f.sync_all().map_err(io_err)?,
+        None => {}
+    }
+    Ok(after_snapshot(stamp))
+}
+
+/// A store, as this process last read it.
+///
+/// It holds no lock between calls, so any number of processes can keep one
+/// open. `state` answers from memory; `refresh` reads what others have written
+/// since; `write` takes the lock, refreshes, and hands out a `Writer`.
+#[derive(Drop)]
+#[partial]
+pub struct Store {
+    state: State,
+    pos: Position,
+    paths: Paths,
+    damage: Option<StoreError>,
+    /// What came in and has not been handed to the caller yet.
+    news: Refreshed,
+    /// The bytes of log it came from.
+    news_bytes: usize,
+    /// The batch up to which this process knows the log to be on the disk.
+    synced: Option<u64>,
+}
+
 impl Store {
-    /// Open or create a store in `dir`, recovering from whatever a crash left.
-    ///
-    /// A torn tail is cut off and reported in `torn_bytes`. A corrupt log, an
-    /// incomplete snapshot or a schema mismatch is refused, leaving the files
-    /// as they were for an operator to look at. A directory another `Store`
-    /// has open is refused with `Locked`; the lock is released when the
-    /// `Store` is dropped.
+    /// Make a new, empty store in `dir`, making the directory if needed.
+    /// `Exists` if there is one already, or a part of one. If a crash cuts this
+    /// short, the directory holds either no store yet, so it can be run again,
+    /// or an empty one without a log, which `open` refuses; delete it. Of the
+    /// directories it makes, only the last one's entry is synced.
     #[partial]
     #[unconfined]
-    pub fn open(dir: &str, schema: Vec<TableDef>) -> Result<(Store, OpenReport), StoreError> {
-        check_schema(&schema)?;
-        fs::create_dir_all(dir).map_err(io_err)?;
-        let lock = lock_dir(dir)?;
-        let log = join(dir, "store.log");
-        let snap = join(dir, "store.snap");
-        let scratch = join(dir, "store.snap.new");
-
-        let snapshot = read_log(snap.as_str()).map_err(io_err)?;
-        if snapshot.stopped != Stopped::Clean {
-            // A snapshot is replaced by rename, never appended to, so it has
-            // no legitimate torn state.
-            return Err(StoreError::Undecodable);
-        }
-        let recovered = read_log(log.as_str()).map_err(io_err)?;
-        let (state, batches) = recover_state(&schema, &snapshot.records, &recovered)?;
-        // Every record but the header and the trailer is a row.
-        let snapshot_rows = snapshot.records.len().saturating_sub(2);
-
-        let mut torn: usize = 0;
-        if decide(&recovered.stopped) == Decision::ReplayAndTruncate {
-            let len = fs::metadata(log.as_str()).map_err(io_err)?.len() as usize;
-            torn = len.saturating_sub(recovered.good_bytes);
-            truncate_to(log.as_str(), recovered.good_bytes).map_err(io_err)?;
-        }
-
-        let mut d = String::new();
-        d.push_str(dir);
-        let store = Store {
+    pub fn create(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<Store, StoreError> {
+        check_schema(schema)?;
+        let state = State::new(schema);
+        let pos = write_new(dir, &state, random_16()?, 0, 0, wait)?;
+        Ok(Store {
             state: state,
-            dir: d,
-            log: log,
-            snap: snap,
-            scratch: scratch,
-            good: recovered.good_bytes,
-            poisoned: false,
-            _lock: lock,
-        };
-        Ok((store, OpenReport { snapshot_rows: snapshot_rows, batches: batches, torn_bytes: torn }))
+            pos: pos,
+            paths: paths_in(dir),
+            damage: None,
+            news: no_news(),
+            news_bytes: 0,
+            synced: Some(0),
+        })
     }
 
-    /// The current state, for reads.
+    /// Open the store in `dir`. `NoStore` if there is none: a wrong path, a
+    /// missing disk or a deleted file is never an empty store.
+    ///
+    /// Reads under a shared lock and changes nothing in the store. A torn tail is
+    /// left where it is and reported in `torn_bytes`. A corrupt log, a gap in
+    /// its numbering, an incomplete snapshot or another schema is refused.
+    #[partial]
+    #[unconfined]
+    pub fn open(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<(Store, OpenReport), StoreError> {
+        let (store, report) = Store::open_damaged(dir, schema, wait)?;
+        match store.damage {
+            Some(why) => Err(why),
+            None => Ok((store, report)),
+        }
+    }
+
+    /// Like `open`, but damage in the log is not an error: the store holds
+    /// everything before it, `damage` says what was found, and `write` is
+    /// refused. For showing what can still be read, and for salvage.
+    #[partial]
+    #[unconfined]
+    pub fn open_damaged(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<(Store, OpenReport), StoreError> {
+        check_schema(schema)?;
+        let paths = paths_in(dir);
+        present(&paths)?;
+        let _lock = take_lock(&paths, false, wait)?;
+        let Loaded { state, pos, report, damage } = load(&paths, schema)?;
+        let store = Store {
+            state: state,
+            pos: pos,
+            paths: paths,
+            damage: damage,
+            news: no_news(),
+            news_bytes: 0,
+            synced: None,
+        };
+        Ok((store, report))
+    }
+
+    /// The state as of the last `open`, `refresh` or `write`.
     #[partial]
     #[unconfined]
     pub fn state(&self) -> &State {
         &self.state
     }
 
+    /// What was wrong with the log at the last read, if anything. The state is
+    /// then everything before the damage.
+    #[partial]
+    #[unconfined]
+    pub fn damage(&self) -> Option<StoreError> {
+        self.damage
+    }
+
+    /// Where this process has read to: store id, snapshot, batch number.
+    #[partial]
+    #[unconfined]
+    pub fn position(&self) -> Position {
+        self.pos
+    }
+
     /// Bytes in the log since the last checkpoint.
     #[partial]
     #[unconfined]
     pub fn log_bytes(&self) -> usize {
-        self.good
+        self.pos.good
+    }
+
+    /// Bring the state up to date, and say what came in. Usually this reads the
+    /// snapshot's first record, the last batch already known, and the bytes
+    /// appended since; if the snapshot was replaced, it reads everything again.
+    ///
+    /// On an error the state is still whole and usable, but may be behind:
+    /// everything before any damage has been applied. A batch seen here can
+    /// have been written by a process that was killed before its fsync; only
+    /// after a `write` is it sure to be on the disk.
+    #[partial]
+    #[unconfined]
+    pub fn refresh(&mut self, wait: Duration) -> Result<Refreshed, StoreError> {
+        present(&self.paths)?;
+        let _lock = take_lock(&self.paths, false, wait)?;
+        let _torn = self.catch_up()?;
+        Ok(self.take_news())
+    }
+
+    /// What came in with calls that failed or could not say so, such as
+    /// `commit`. Reads nothing.
+    #[partial]
+    #[unconfined]
+    pub fn take_news(&mut self) -> Refreshed {
+        self.news_bytes = 0;
+        std::mem::replace(&mut self.news, no_news())
+    }
+
+    /// Refresh with the lock held, adding to `news`. Says how many torn bytes
+    /// follow the last whole batch.
+    #[partial]
+    #[unconfined]
+    fn catch_up(&mut self) -> Result<usize, StoreError> {
+        let head = match read_first(self.paths.snap.as_str()).map_err(io_err)? {
+            Some(h) => h,
+            None => return Err(StoreError::Undecodable),
+        };
+        let stamp = snapshot_stamp(head.as_slice())?;
+        if stamp.id != self.pos.stamp.id {
+            return Err(StoreError::WrongStore);
+        }
+        if stamp != self.pos.stamp {
+            let schema = self.state.schema.clone();
+            let Loaded { state, pos, report, damage } = load(&self.paths, &schema)?;
+            let records = match read_from(self.paths.log.as_str(), 0) {
+                Ok(r) => r.records,
+                Err(_) => Vec::new(),
+            };
+            if parted(&self.pos, &pos, &records) {
+                // An older copy was put in place, and may have been written to.
+                return Err(StoreError::Changed);
+            }
+            self.state = state;
+            self.pos = pos;
+            self.damage = damage;
+            self.synced = None;
+            self.news = Refreshed { effects: Vec::new(), reloaded: true };
+            self.news_bytes = 0;
+            return match damage {
+                Some(why) => Err(why),
+                None => Ok(report.torn_bytes),
+            };
+        }
+        // Start with the last batch already applied, to be sure the log is
+        // still the one it was read from.
+        let mut more = match read_from(self.paths.log.as_str(), self.pos.last) {
+            Ok(r) => r,
+            Err(e) => {
+                return if e.kind() == io::ErrorKind::UnexpectedEof { Err(StoreError::Changed) } else { Err(io_err(e)) };
+            }
+        };
+        if self.pos.last < self.pos.good {
+            let known = match more.records.first() {
+                Some(rec) => crc32c(rec.as_slice()) == self.pos.link,
+                None => false,
+            };
+            if !known {
+                return Err(StoreError::Changed);
+            }
+            if more.records.len() > 0 {
+                let _seen = more.records.remove(0);
+            }
+        }
+        let before = self.pos.good;
+        let Followed { batches: _b, effects, damage } = follow(&mut self.state, &mut self.pos, &more, true);
+        add_news(&mut self.news, &mut self.news_bytes, effects, self.pos.good.saturating_sub(before));
+        self.damage = damage;
+        let mut torn: usize = 0;
+        if damage == None && more.stopped == Stopped::TornTail {
+            let (n, found) = look_at_tail(&self.paths, &self.pos)?;
+            torn = n;
+            self.damage = found;
+        }
+        match self.damage {
+            Some(why) => Err(why),
+            None => Ok(torn),
+        }
+    }
+
+    /// Take the store for writing: wait up to `wait` for the lock, refresh, cut
+    /// off a torn tail, and make sure that what others wrote is on the disk, so
+    /// nothing is decided on a batch that a power cut could still take back.
+    /// The lock is held until the `Writer` is dropped, so what a caller decides
+    /// from `Writer::state` is still true when it commits.
+    #[partial]
+    #[unconfined]
+    pub fn write(&mut self, wait: Duration) -> Result<Writer<'_>, StoreError> {
+        present(&self.paths)?;
+        let lock = take_lock(&self.paths, true, wait)?;
+        let torn = self.catch_up()?;
+        if torn > 0 {
+            truncate_to(self.paths.log.as_str(), self.pos.good).map_err(io_err)?;
+        }
+        if self.synced != Some(self.pos.number) {
+            let log = File::open(self.paths.log.as_str()).map_err(io_err)?;
+            log.sync_all().map_err(io_err)?;
+            self.synced = Some(self.pos.number);
+        }
+        Ok(Writer { store: self, poisoned: false, _lock: lock })
+    }
+
+    /// `write` and then `commit`, for a batch that does not depend on what is
+    /// in the store. What others wrote in the meantime is kept for the next
+    /// `refresh` or `take_news`.
+    #[partial]
+    #[unconfined]
+    pub fn commit(&mut self, batch: &Batch, wait: Duration) -> Result<(), StoreError> {
+        let mut w = self.write(wait)?;
+        w.commit(batch)
+    }
+
+    /// Write the state, as last read, into a directory that holds no store: a
+    /// compact backup. The copy has the same store id and its own generation,
+    /// so a process that follows this store notices if the copy takes its
+    /// place.
+    #[partial]
+    #[unconfined]
+    pub fn copy_to(&self, dir: &str, wait: Duration) -> Result<(), StoreError> {
+        let _pos = write_new(dir, &self.state, self.pos.stamp.id, self.pos.number, self.pos.link, wait)?;
+        Ok(())
+    }
+
+    /// Turn a store written by 0.1 into this format, in place, and say what was
+    /// in it. Safe to run again if it was interrupted, and changes nothing in a
+    /// store already in this format.
+    ///
+    /// Keep a copy of the directory first, and check the report against what
+    /// you expect. 0.1 wrote no snapshot until the first checkpoint, so one that
+    /// has been lost can't be told from one that never was: `snapshot_rows` is
+    /// then 0, and the store holds only what was written after it. A snapshot
+    /// without a log is refused: if it holds anything, its log has been lost.
+    ///
+    /// A 0.1 store that never held a record has no log or an empty one. There
+    /// is nothing to upgrade: delete it and use `create`.
+    #[partial]
+    #[unconfined]
+    pub fn upgrade(dir: &str, schema: &Vec<TableDef>, wait: Duration) -> Result<OpenReport, StoreError> {
+        check_schema(schema)?;
+        let paths = paths_in(dir);
+        match present(&paths) {
+            Ok(()) => {}
+            Err(StoreError::OldFormat) => {}
+            Err(why) => return Err(why),
+        }
+        let _lock = take_lock(&paths, true, wait)?;
+        let mut old: Vec<Vec<u8>> = Vec::new();
+        if len_of(paths.snap.as_str())?.is_some() {
+            let snapshot = read_from(paths.snap.as_str(), 0).map_err(io_err)?;
+            if snapshot.stopped != Stopped::Clean {
+                return Err(StoreError::Undecodable);
+            }
+            old = snapshot.records;
+            let (_state, version, _stamp) = load_snapshot(schema, &old)?;
+            if version == FORMAT_VERSION {
+                // Done before, or interrupted before the old log was emptied.
+                let log = read_from(paths.log.as_str(), 0).map_err(io_err)?;
+                match log.records.first() {
+                    Some(rec) => {
+                        if decode_effects(rec.as_slice()).is_some() {
+                            sync_dir(dir).map_err(io_err)?;
+                            truncate_to(paths.log.as_str(), 0).map_err(io_err)?;
+                        }
+                    }
+                    None => {}
+                }
+                let Loaded { state: _s, pos: _p, report, damage } = load(&paths, schema)?;
+                return match damage {
+                    Some(why) => Err(why),
+                    None => Ok(report),
+                };
+            }
+        }
+        let log = read_from(paths.log.as_str(), 0).map_err(io_err)?;
+        if log.stopped == Stopped::TornTail {
+            let mut file = File::open(paths.log.as_str()).map_err(io_err)?;
+            let _at = file.seek(SeekFrom::Start(log.good_bytes as u64)).map_err(io_err)?;
+            let mut tail: Vec<u8> = Vec::new();
+            let _n = file.read_to_end(&mut tail).map_err(io_err)?;
+            if old_history_goes_on(tail.as_slice()) {
+                return Err(StoreError::Corrupt);
+            }
+        }
+        let state = recover_old(schema, &old, &log)?;
+        let len = match len_of(paths.log.as_str())? {
+            Some(n) => n as usize,
+            None => 0,
+        };
+        let report = OpenReport {
+            snapshot_rows: old.len().saturating_sub(2),
+            batches: log.records.len(),
+            torn_bytes: len.saturating_sub(log.good_bytes),
+        };
+        let stamp = Stamp { id: random_16()?, generation: random_16()?, number: 0, link: 0 };
+        let bytes = match frame_all(&snapshot_records(&state, &stamp)) {
+            Some(b) => b,
+            None => return Err(StoreError::TooLarge),
+        };
+        checkpoint(paths.snap.as_str(), paths.scratch.as_str(), paths.log.as_str(), dir, bytes.as_slice())
+            .map_err(io_err)?;
+        Ok(report)
+    }
+}
+
+/// The right to write, and the lock that goes with it.
+#[derive(Drop)]
+#[partial]
+pub struct Writer<'a> {
+    store: &'a mut Store,
+    /// Set when an IO failure leaves the log's length unknown.
+    poisoned: bool,
+    _lock: File,
+}
+
+impl<'a> Writer<'a> {
+    /// The current state: nobody else can change it while this value lives.
+    #[partial]
+    #[unconfined]
+    pub fn state(&self) -> &State {
+        &self.store.state
+    }
+
+    /// What has come in from other processes since the caller was last told.
+    /// Take it before committing, to have it apart from the caller's own.
+    #[partial]
+    #[unconfined]
+    pub fn take_news(&mut self) -> Refreshed {
+        self.store.take_news()
+    }
+
+    /// Bytes in the log since the last checkpoint.
+    #[partial]
+    #[unconfined]
+    pub fn log_bytes(&self) -> usize {
+        self.store.pos.good
     }
 
     /// Apply a batch and make it durable: every op or none, in memory and on
     /// disk. Returns once the batch is fsync'd. A refused op leaves nothing
     /// changed; a failed write is rolled back in memory and cut off the log.
+    ///
+    /// After an `Io` error the batch is not in memory, and normally not on
+    /// disk either. If the cut fails too, this writer is `Poisoned`; the next
+    /// `write` reads what the disk really holds.
     #[partial]
     #[unconfined]
     pub fn commit(&mut self, batch: &Batch) -> Result<(), StoreError> {
         if self.poisoned {
             return Err(StoreError::Poisoned);
         }
-        let applied = apply_batch(&mut self.state, batch)?;
+        if self.store.pos.number == u64::MAX {
+            return Err(StoreError::TooLarge);
+        }
+        let number = self.store.pos.number + 1;
+        self.check_untouched()?;
+        let applied = apply_batch(&mut self.store.state, batch)?;
         if applied.effects.len() == 0 {
             return Ok(());
         }
-        let payload = encode_effects(&applied.effects);
+        let payload = encode_batch(&self.store.pos.stamp.id, number, self.store.pos.link, &applied.effects);
         if payload.len() > MAX_RECORD {
-            revert(&mut self.state, applied);
+            revert(&mut self.store.state, applied);
             return Err(StoreError::TooLarge);
         }
-        match append(self.log.as_str(), payload.as_slice()) {
+        match append(self.store.paths.log.as_str(), payload.as_slice()) {
             Ok(()) => {
-                self.good = self.good.saturating_add(HEADER_LEN).saturating_add(payload.len());
+                self.store.pos.number = number;
+                self.store.pos.link = crc32c(payload.as_slice());
+                self.store.pos.last = self.store.pos.good;
+                self.store.synced = Some(number);
+                if self.store.news.effects.len() > 0 {
+                    // Older news is still waiting; keep the order.
+                    let Applied { effects, undo: _u, seqs: _s } = applied;
+                    let store = &mut *self.store;
+                    add_news(&mut store.news, &mut store.news_bytes, effects, payload.len());
+                }
+                self.store.pos.good =
+                    self.store.pos.good.saturating_add(HEADER_LEN).saturating_add(payload.len());
                 Ok(())
             }
             Err(e) => {
-                revert(&mut self.state, applied);
+                revert(&mut self.store.state, applied);
                 // Part of the record may have reached the file. Cut back to the
                 // last whole record, or the next append would land after a
                 // partial frame and never be read again.
-                if truncate_to(self.log.as_str(), self.good).is_err() {
+                if truncate_to(self.store.paths.log.as_str(), self.store.pos.good).is_err() {
                     self.poisoned = true;
                 }
                 Err(io_err(e))
@@ -1643,30 +2585,75 @@ impl Store {
         }
     }
 
+    /// Make sure the files are still the ones this writer knows, before adding
+    /// to them or replacing them. They are, while every program respects the
+    /// lock; somebody putting back a backup by hand may not.
+    #[partial]
+    #[unconfined]
+    fn check_untouched(&mut self) -> Result<(), StoreError> {
+        let same_log = len_of(self.store.paths.log.as_str())? == Some(self.store.pos.good as u64);
+        let same_snapshot = match read_first(self.store.paths.snap.as_str()).map_err(io_err)? {
+            Some(head) => snapshot_stamp(head.as_slice()) == Ok(self.store.pos.stamp),
+            None => false,
+        };
+        if same_log && same_snapshot {
+            Ok(())
+        } else {
+            self.poisoned = true;
+            Err(StoreError::Changed)
+        }
+    }
+
+    /// Make sure `next_id` hands out nothing up to and including `to`, now and
+    /// after a reopen, by writing a snapshot. For a restored backup, whose
+    /// later ids may have been handed out before it was restored.
+    #[partial]
+    #[unconfined]
+    pub fn raise_ids(&mut self, table: usize, to: i64) -> Result<(), StoreError> {
+        if table >= self.store.state.tables.len() {
+            return Err(StoreError::NoSuchTable);
+        }
+        let before = self.store.state.tables[table].seq;
+        if to > before {
+            self.store.state.tables[table].seq = to;
+        }
+        let done = self.checkpoint();
+        if done.is_err() && table < self.store.state.tables.len() {
+            self.store.state.tables[table].seq = before;
+        }
+        done
+    }
+
     /// Write a snapshot and empty the log. Snapshot first, then truncate, so a
-    /// crash between the two leaves a log that replays idempotently over the
-    /// snapshot. Any failure poisons the store, because the log's length is
-    /// then unknown; reopening recovers.
+    /// crash between the two leaves a log whose batches the snapshot's number
+    /// already covers. Any failure poisons this writer, because the log's
+    /// length is then unknown; the next `write` recovers.
     #[partial]
     #[unconfined]
     pub fn checkpoint(&mut self) -> Result<(), StoreError> {
         if self.poisoned {
             return Err(StoreError::Poisoned);
         }
-        let records = snapshot_records(&self.state);
-        let bytes = match frame_all(&records) {
+        self.check_untouched()?;
+        let stamp = Stamp {
+            id: self.store.pos.stamp.id,
+            generation: random_16()?,
+            number: self.store.pos.number,
+            link: self.store.pos.link,
+        };
+        let bytes = match frame_all(&snapshot_records(&self.store.state, &stamp)) {
             Some(b) => b,
             None => return Err(StoreError::TooLarge),
         };
         match checkpoint(
-            self.snap.as_str(),
-            self.scratch.as_str(),
-            self.log.as_str(),
-            self.dir.as_str(),
+            self.store.paths.snap.as_str(),
+            self.store.paths.scratch.as_str(),
+            self.store.paths.log.as_str(),
+            self.store.paths.dir.as_str(),
             bytes.as_slice(),
         ) {
             Ok(()) => {
-                self.good = 0;
+                self.store.pos = after_snapshot(stamp);
                 Ok(())
             }
             Err(e) => {

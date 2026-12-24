@@ -12,13 +12,16 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::ExitCode;
 use std::string::String;
+use std::time::Duration;
 use std::vec::Vec;
 
 use rattle_store::{
-    Batch, Column, IndexDef, Kind, OpenReport, Row, Store, StoreError, TableDef, Value, column, key,
-    key1, real, text,
+    Batch, Column, IndexDef, Kind, OpenReport, Row, Store, StoreError, TableDef, Value, column,
+    decode_batch, encode_batch, encode_effects, key, key1, last_writer, lock_shared, real, text,
 };
 
 // Tables, named by position in the schema.
@@ -170,10 +173,90 @@ fn fresh(base: &str, name: &str) -> String {
     d
 }
 
+/// No waiting: every case but the ones about waiting has the store to itself.
+#[unconfined]
+#[partial]
+fn now() -> Duration {
+    Duration::from_millis(0)
+}
+
+/// Open the store, or make it if the directory holds none.
 #[unconfined]
 #[partial]
 fn open(dir: &str) -> Result<(Store, OpenReport), StoreError> {
-    Store::open(dir, schema())
+    match Store::open(dir, &schema(), now()) {
+        Err(StoreError::NoStore) => {
+            let _ = Store::create(dir, &schema(), now())?;
+            Store::open(dir, &schema(), now())
+        }
+        other => other,
+    }
+}
+
+/// Open it only if it is there.
+#[unconfined]
+#[partial]
+fn open_only(dir: &str) -> Result<(Store, OpenReport), StoreError> {
+    Store::open(dir, &schema(), now())
+}
+
+#[unconfined]
+#[partial]
+fn save(s: &mut Store, b: &Batch) -> Result<(), StoreError> {
+    s.commit(b, now())
+}
+
+#[unconfined]
+#[partial]
+fn checkpoint(s: &mut Store) -> Result<(), StoreError> {
+    let mut w = s.write(now())?;
+    w.checkpoint()
+}
+
+/// Add one round under the next free id.
+#[unconfined]
+#[partial]
+fn add(s: &mut Store, title: &str) -> Result<i64, StoreError> {
+    let mut w = s.write(now())?;
+    let n = match w.state().next_id(ROUNDS)? {
+        Some(n) => n,
+        None => return Err(StoreError::TooLarge),
+    };
+    let mut b = Batch::new();
+    b.insert(ROUNDS, round(n, title, "takes"));
+    w.commit(&b)?;
+    Ok(n)
+}
+
+#[unconfined]
+#[partial]
+fn exists(path: &str) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+#[unconfined]
+#[partial]
+fn read_all(path: &str) -> Vec<u8> {
+    match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => Vec::new(),
+    }
+}
+
+/// A store with rounds 1 to `n`, one batch each. Returns its directory.
+#[unconfined]
+#[partial]
+fn store_of(base: &str, name: &str, n: usize) -> String {
+    let dir = fresh(base, name);
+    match open(dir.as_str()) {
+        Ok((mut s, _r)) => {
+            for _ in 0..n {
+                let _ = add(&mut s, "r");
+            }
+        }
+        Err(_) => {}
+    }
+    dir
 }
 
 #[unconfined]
@@ -236,7 +319,7 @@ fn is_err(r: &Result<(Store, OpenReport), StoreError>, want: StoreError) -> bool
 #[unconfined]
 #[partial]
 fn commit_is(s: &mut Store, b: &Batch, want: StoreError) -> bool {
-    match s.commit(b) {
+    match s.commit(b, now()) {
         Ok(()) => false,
         Err(e) => e == want,
     }
@@ -291,10 +374,916 @@ fn list(xs: &[i64]) -> Vec<i64> {
     v
 }
 
+/// Whether opening fails, with anything but "there is no store here".
+#[unconfined]
+#[partial]
+fn refused(dir: &str) -> bool {
+    match open_only(dir) {
+        Ok(_) => false,
+        Err(StoreError::NoStore) => false,
+        Err(_) => true,
+    }
+}
+
+/// Whether opening fails because the system could not read a file that is there.
+#[unconfined]
+#[partial]
+fn unreadable(dir: &str) -> bool {
+    match open_only(dir) {
+        Err(StoreError::Io(kind)) => kind != io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
+/// Whether both a refresh and a write answer `Changed`.
+#[unconfined]
+#[partial]
+fn changed(s: &mut Store) -> bool {
+    let r = match s.refresh(now()) {
+        Err(StoreError::Changed) => true,
+        _ => false,
+    };
+    let w = match add(s, "x") {
+        Err(StoreError::Changed) => true,
+        _ => false,
+    };
+    r && w
+}
+
+#[unconfined]
+#[partial]
+fn set_mode(path: &str, mode: u32) {
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+/// A store that is not there, or can't be read, is never an empty store.
+#[unconfined]
+#[partial]
+fn missing_or_unreadable(t: &mut Tally, base: &str) {
+    println!("\nmissing or unreadable");
+    let nowhere = join(base, "nowhere");
+    let _ = fs::remove_dir_all(nowhere.as_str());
+    check(t, is_err(&open_only(nowhere.as_str()), StoreError::NoStore), "  opening a directory that isn't there is NoStore");
+    check(t, !exists(nowhere.as_str()), "  and doesn't make it");
+    let empty = fresh(base, "empty");
+    check(t, is_err(&open_only(empty.as_str()), StoreError::NoStore), "  opening an empty directory is NoStore");
+    let still_empty = match fs::read_dir(empty.as_str()) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(_) => false,
+    };
+    check(t, still_empty, "  and puts nothing in it");
+
+    let dir = store_of(base, "twice", 3);
+    let again = match Store::create(dir.as_str(), &schema(), now()) {
+        Err(StoreError::Exists) => true,
+        _ => false,
+    };
+    let kept = match open_only(dir.as_str()) {
+        Ok((s, _r)) => count(&s, ROUNDS) == 3,
+        Err(_) => false,
+    };
+    check(t, again && kept, "  create refuses a directory that holds a store, and leaves it alone");
+
+    // The snapshot is gone, the log is there: 0.1 opened this as an empty store
+    // plus whatever the log held.
+    let dir = store_of(base, "no-snap", 2);
+    let snap = join(dir.as_str(), "store.snap");
+    let log = join(dir.as_str(), "store.log");
+    let _ = fs::remove_file(snap.as_str());
+    check(t, refused(dir.as_str()), "  a store whose snapshot is missing is refused");
+    let made = match Store::create(dir.as_str(), &schema(), now()) {
+        Err(StoreError::Exists) => true,
+        _ => false,
+    };
+    check(t, made && file_len(log.as_str()) > 0, "  and create won't start over on top of its log");
+
+    let dir = store_of(base, "no-log", 2);
+    let log = join(dir.as_str(), "store.log");
+    let _ = fs::remove_file(log.as_str());
+    check(t, is_err(&open_only(dir.as_str()), StoreError::Io(io::ErrorKind::NotFound)), "  a store whose log is missing is refused");
+
+    // Right after a checkpoint everything is in the snapshot and the log is
+    // empty. Losing the snapshot then must not look like "no store yet".
+    let dir = store_of(base, "no-snap-after-checkpoint", 3);
+    match open_only(dir.as_str()) {
+        Ok((mut s, _r)) => {
+            let emptied = checkpoint(&mut s).is_ok() && file_len(join(dir.as_str(), "store.log").as_str()) == 0;
+            let _ = fs::remove_file(join(dir.as_str(), "store.snap").as_str());
+            let made = match Store::create(dir.as_str(), &schema(), now()) {
+                Err(StoreError::Exists) => true,
+                _ => false,
+            };
+            check(t, emptied && refused(dir.as_str()) && made, "  a lost snapshot is refused by open and create even when the log is empty");
+            let r = s.refresh(now()).is_err();
+            check(t, r && add(&mut s, "x").is_err() && count(&s, ROUNDS) == 3, "  and by a handle that had the store open, which keeps what it read");
+        }
+        Err(_) => check(t, false, "  open"),
+    }
+
+    // A create cut short before its snapshot arrived, and one cut short after.
+    let dir = fresh(base, "half-made");
+    let _ = fs::write(join(dir.as_str(), "store.snap.new").as_str(), "half".as_bytes());
+    let _ = fs::write(join(dir.as_str(), "store.lock").as_str(), "".as_bytes());
+    let none = is_err(&open_only(dir.as_str()), StoreError::NoStore);
+    check(t, none && Store::create(dir.as_str(), &schema(), now()).is_ok(), "  a create cut short by a crash is no store yet, and can be run again");
+    let _ = fs::remove_file(join(dir.as_str(), "store.log").as_str());
+    check(t, refused(dir.as_str()), "  or, cut short later, a store without a log, which is refused");
+
+    let mut n: usize = 0;
+    let files: [&str; 2] = ["store.snap", "store.log"];
+    for name in files.iter() {
+        let dir = store_of(base, "folder", 2);
+        let path = join(dir.as_str(), *name);
+        let _ = fs::remove_file(path.as_str());
+        let _ = fs::create_dir_all(path.as_str());
+        if fs::read_dir(path.as_str()).is_ok() && unreadable(dir.as_str()) {
+            n = n.saturating_add(1);
+        }
+        // Reading this file from its start is an IO error, for root too.
+        let dir = store_of(base, "read-error", 2);
+        let path = join(dir.as_str(), *name);
+        let _ = fs::remove_file(path.as_str());
+        let _ = symlink("/proc/self/mem", path.as_str());
+        if fs::File::open(path.as_str()).is_ok() && unreadable(dir.as_str()) {
+            n = n.saturating_add(1);
+        }
+    }
+    check(t, n == 4, "  a folder in place of a file, and a file that opens but can't be read, are refused");
+
+    let dir = store_of(base, "denied", 2);
+    let snap = join(dir.as_str(), "store.snap");
+    let log = join(dir.as_str(), "store.log");
+    set_mode(snap.as_str(), 0);
+    if fs::read(snap.as_str()).is_ok() {
+        println!("skip   no permission: this user may read everything (root)");
+    } else {
+        let denied = StoreError::Io(io::ErrorKind::PermissionDenied);
+        let a = is_err(&open_only(dir.as_str()), denied);
+        set_mode(snap.as_str(), 0o644);
+        set_mode(log.as_str(), 0);
+        let b = is_err(&open_only(dir.as_str()), denied);
+        set_mode(log.as_str(), 0o644);
+        let c = open_only(dir.as_str()).is_ok();
+        check(t, a && b && c, "  no permission on either file is PermissionDenied, and it opens again once allowed");
+        set_mode(dir.as_str(), 0);
+        let d = is_err(&open_only(dir.as_str()), denied);
+        set_mode(dir.as_str(), 0o755);
+        check(t, d, "  and so is no permission on the directory");
+        // Reading must not need the right to write.
+        set_mode(snap.as_str(), 0o444);
+        set_mode(log.as_str(), 0o444);
+        set_mode(join(dir.as_str(), "store.lock").as_str(), 0o444);
+        set_mode(join(dir.as_str(), "store.gate").as_str(), 0o444);
+        set_mode(dir.as_str(), 0o555);
+        let e = open_only(dir.as_str()).is_ok();
+        let made = Store::create(join(dir.as_str(), "inner").as_str(), &schema(), now());
+        let f = match made {
+            Err(StoreError::Io(io::ErrorKind::PermissionDenied)) => true,
+            _ => false,
+        };
+        set_mode(dir.as_str(), 0o755);
+        check(t, f, "  create where this user may not write is PermissionDenied");
+        // A directory made for this user, under one it may pass but not list.
+        let inner = join(dir.as_str(), "given");
+        let _ = fs::create_dir_all(inner.as_str());
+        set_mode(dir.as_str(), 0o311);
+        let given = Store::create(inner.as_str(), &schema(), now()).is_ok();
+        set_mode(dir.as_str(), 0o755);
+        check(t, given, "  create works in a directory that is there, though its parent can't be read");
+        check(t, e, "  a store that may only be read opens for reading");
+    }
+}
+
+/// Two handles on one directory stand in for two processes: `flock` treats
+/// them the same.
+#[unconfined]
+#[partial]
+fn several_handles(t: &mut Tally, base: &str) {
+    println!("\nseveral handles");
+    let dir = store_of(base, "follow", 1);
+    let (mut a, mut b) = match (open_only(dir.as_str()), open_only(dir.as_str())) {
+        (Ok((a, _)), Ok((b, _))) => (a, b),
+        _ => {
+            check(t, false, "  two handles open");
+            return;
+        }
+    };
+    let _ = add(&mut a, "from a");
+    let _ = add(&mut a, "from a");
+    check(t, count(&b, ROUNDS) == 1, "  a handle doesn't see others' writes by itself");
+    let r = b.refresh(now());
+    let ok = match r {
+        Ok(r) => !r.reloaded && r.effects.len() == 2,
+        Err(_) => false,
+    };
+    check(t, ok && count(&b, ROUNDS) == 3, "  a refresh brings them in, and says what they were");
+    let _ = add(&mut a, "from a");
+    check(t, add(&mut b, "from b") == Ok(5), "  taking the store for writing refreshes first, so ids don't collide");
+    let mut wrong: usize = 0;
+    for i in 0..20 {
+        let got = if i % 2 == 0 { add(&mut a, "a") } else { add(&mut b, "b") };
+        if got != Ok(6 + i) {
+            wrong = wrong.saturating_add(1);
+        }
+    }
+    let whole = match open_only(dir.as_str()) {
+        Ok((s, r)) => count(&s, ROUNDS) == 25 && r.batches == 25,
+        Err(_) => false,
+    };
+    check(t, wrong == 0 && whole, "  two handles writing in turn lose nothing");
+
+    check(t, checkpoint(&mut a).is_ok(), "  one of them writes a snapshot");
+    let _ = add(&mut a, "after");
+    let r = b.refresh(now());
+    let ok = match r {
+        Ok(r) => r.reloaded && r.effects.len() == 0,
+        Err(_) => false,
+    };
+    check(t, ok && count(&b, ROUNDS) == 26, "  the other notices, reads everything again, and has the write after it");
+    check(t, a.position() == b.position(), "  and both stand at the same place");
+    // The log is now longer than what `b` had read before the snapshot only by
+    // accident of size; make it so on purpose and check again.
+    let before = b.log_bytes();
+    let _ = checkpoint(&mut a);
+    while a.log_bytes() <= before.saturating_add(50) && a.log_bytes() < 1000000 {
+        if add(&mut a, "long").is_err() {
+            break;
+        }
+    }
+    let same = b.refresh(now()).is_ok() && count(&a, ROUNDS) == count(&b, ROUNDS);
+    check(t, same, "  even when the new log has already grown past the old one");
+
+    // A torn tail is for a writer to cut. A reader steps round it.
+    let log = join(dir.as_str(), "store.log");
+    let good = file_len(log.as_str());
+    let mut bytes = read_all(log.as_str());
+    bytes.extend_from_slice(&[0, 0, 0, 9, 1, 2]);
+    let _ = fs::write(log.as_str(), bytes.as_slice());
+    let r1 = b.refresh(now()).is_ok();
+    let r2 = b.refresh(now()).is_ok();
+    check(t, r1 && r2 && file_len(log.as_str()) == good.saturating_add(6), "  a reader leaves a torn tail alone");
+    let n = count(&b, ROUNDS);
+    let wrote = add(&mut b, "after the tear").is_ok();
+    check(t, wrote && a.refresh(now()).is_ok() && count(&a, ROUNDS) == n.saturating_add(1), "  a writer cuts it, and its write is then seen by others");
+}
+
+/// The store's identity and the numbering of its batches.
+#[unconfined]
+#[partial]
+fn history_checks(t: &mut Tally, base: &str) {
+    println!("\nidentity and history");
+    // Another store in the same place.
+    let dir = store_of(base, "swapped", 2);
+    let other = store_of(base, "swapped-other", 5);
+    let snap = join(dir.as_str(), "store.snap");
+    let log = join(dir.as_str(), "store.log");
+    match open_only(dir.as_str()) {
+        Ok((mut s, _r)) => {
+            copy(join(other.as_str(), "store.snap").as_str(), snap.as_str());
+            copy(join(other.as_str(), "store.log").as_str(), log.as_str());
+            let r = match s.refresh(now()) {
+                Err(StoreError::WrongStore) => true,
+                _ => false,
+            };
+            let w = match add(&mut s, "x") {
+                Err(StoreError::WrongStore) => true,
+                _ => false,
+            };
+            check(t, r && w && count(&s, ROUNDS) == 2, "  a different store in the same place is WrongStore, for reads and writes");
+        }
+        Err(_) => check(t, false, "  open"),
+    }
+    let dir = store_of(base, "mixed", 2);
+    copy(join(other.as_str(), "store.log").as_str(), join(dir.as_str(), "store.log").as_str());
+    check(t, is_err(&open_only(dir.as_str()), StoreError::WrongStore), "  and so is another store's log beside this store's snapshot");
+
+    // Committed batches gone from the end, under a handle that had read them.
+    let dir = store_of(base, "shrunk", 3);
+    let log = join(dir.as_str(), "store.log");
+    match open_only(dir.as_str()) {
+        Ok((mut s, _r)) => {
+            cut(log.as_str(), file_len(log.as_str()).saturating_sub(1));
+            check(t, changed(&mut s) && count(&s, ROUNDS) == 3, "  a log shorter than what was read is Changed, for reads and writes");
+        }
+        Err(_) => check(t, false, "  open"),
+    }
+
+    // One batch missing from the middle, and one there twice.
+    let dir = store_of(base, "gap", 0);
+    let log = join(dir.as_str(), "store.log");
+    let mut ends: Vec<usize> = Vec::new();
+    match open_only(dir.as_str()) {
+        Ok((mut s, _r)) => {
+            for _ in 0..4 {
+                let _ = add(&mut s, "r");
+                ends.push(s.log_bytes());
+            }
+        }
+        Err(_) => {}
+    }
+    let whole = read_all(log.as_str());
+    let (one, two) = match (ends.get(0), ends.get(1)) {
+        (Some(&a), Some(&b)) => (a, b),
+        _ => (0, 0),
+    };
+    let mut gone: Vec<u8> = Vec::new();
+    let mut doubled: Vec<u8> = Vec::new();
+    match (whole.get(..one), whole.get(..two), whole.get(one..), whole.get(two..)) {
+        (Some(first), Some(firsts), Some(after_first), Some(after_second)) => {
+            gone.extend_from_slice(first);
+            gone.extend_from_slice(after_second);
+            doubled.extend_from_slice(firsts);
+            doubled.extend_from_slice(after_first);
+        }
+        _ => {}
+    }
+    let _ = fs::write(log.as_str(), gone.as_slice());
+    check(t, is_err(&open_only(dir.as_str()), StoreError::Gap), "  a batch missing from the middle is a Gap");
+    match Store::open_damaged(dir.as_str(), &schema(), now()) {
+        Ok((mut s, _r)) => {
+            let held = count(&s, ROUNDS) == 1 && s.damage() == Some(StoreError::Gap);
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(50, "x", "takes"));
+            let no = commit_is(&mut s, &b, StoreError::Gap);
+            check(t, held && no && read_all(log.as_str()) == gone, "  open_damaged shows what came before it, and won't write");
+        }
+        Err(_) => check(t, false, "  open_damaged"),
+    }
+    let _ = fs::write(log.as_str(), doubled.as_slice());
+    check(t, is_err(&open_only(dir.as_str()), StoreError::Gap), "  and so is a batch that is there twice");
+    let _ = fs::write(log.as_str(), whole.as_slice());
+    check(t, open_only(dir.as_str()).is_ok(), "  (and the untouched log opens)");
+
+    // One flipped bit in a length, which the checksum does not cover, makes the
+    // rest of the log look like one torn record. It must not be cut off.
+    let mut spared: usize = 0;
+    let mut where_at: usize = 0;
+    for &at in ends.iter() {
+        // The length of the batch after this one; for the last, of the first.
+        let start = if at < whole.len() { at } else { 0 };
+        let _ = fs::write(log.as_str(), whole.as_slice());
+        rot(log.as_str(), start.saturating_add(1));
+        let bad = read_all(log.as_str());
+        let no = is_err(&open_only(dir.as_str()), StoreError::Corrupt);
+        let w = match Store::open_damaged(dir.as_str(), &schema(), now()) {
+            Ok((mut s, _r)) => add(&mut s, "x").is_err() && count(&s, ROUNDS) < 4,
+            Err(_) => false,
+        };
+        if no && w && bad != whole && read_all(log.as_str()) == bad {
+            spared = spared.saturating_add(1);
+        }
+        where_at = start;
+    }
+    let _ = where_at;
+    check(t, ends.len() == 4 && spared == 4, "  a damaged length anywhere in the log is Corrupt, not a torn tail, and nothing is cut");
+    let _ = fs::write(log.as_str(), whole.as_slice());
+    match open_only(dir.as_str()) {
+        Ok((mut s, _r)) => {
+            rot(log.as_str(), two.saturating_add(1));
+            let len = file_len(log.as_str());
+            let fine = add(&mut s, "x").is_ok();
+            // It reads from its last batch on, so it can't see damage before it.
+            // The write may only make the log longer.
+            check(t, fine && file_len(log.as_str()) > len, "  a handle already past the damage doesn't cut the log either");
+        }
+        Err(_) => check(t, false, "  open"),
+    }
+
+    // Damage that appears while a handle is open.
+    let dir = store_of(base, "rot-follow", 1);
+    let log = join(dir.as_str(), "store.log");
+    match (open_only(dir.as_str()), open_only(dir.as_str())) {
+        (Ok((mut a, _)), Ok((mut b, _))) => {
+            let _ = add(&mut a, "two");
+            let at = a.log_bytes().saturating_add(30);
+            let _ = add(&mut a, "three");
+            rot(log.as_str(), at);
+            let r = match b.refresh(now()) {
+                Err(StoreError::Corrupt) => true,
+                _ => false,
+            };
+            check(t, r && count(&b, ROUNDS) == 2 && b.damage() == Some(StoreError::Corrupt), "  a handle that meets damage keeps everything before it");
+            check(t, b.take_news().effects.len() == 1, "  and still tells what came in before it");
+            check(t, add(&mut b, "x").is_err(), "  and refuses to write after it");
+        }
+        _ => check(t, false, "  open"),
+    }
+
+    // A numbered batch whose effects don't fit the schema changes nothing.
+    let dir = store_of(base, "misfit", 1);
+    let log = join(dir.as_str(), "store.log");
+    match open_only(dir.as_str()) {
+        Ok((mut s, _r)) => {
+            let mut effects: Vec<rattle_store::Effect> = Vec::new();
+            effects.push(rattle_store::Effect::Remove(ROUNDS, id(1)));
+            effects.push(rattle_store::Effect::Remove(9, id(1)));
+            let rec = encode_batch(&s.position().stamp.id, 2, s.position().link, &effects);
+            let _ = rattle_journal::append(log.as_str(), rec.as_slice());
+            let r = match s.refresh(now()) {
+                Err(StoreError::SchemaMismatch) => true,
+                _ => false,
+            };
+            check(t, r && count(&s, ROUNDS) == 1, "  a batch that doesn't fit the schema is refused whole, not half applied");
+        }
+        Err(_) => check(t, false, "  open"),
+    }
+}
+
+/// The store's files put back from a copy while a process has it open.
+#[unconfined]
+#[partial]
+fn restored_under(t: &mut Tally, base: &str) {
+    println!("\nrestored from a copy");
+    let dir = store_of(base, "restored", 3);
+    let snap = join(dir.as_str(), "store.snap");
+    let log = join(dir.as_str(), "store.log");
+    let at_three = read_all(log.as_str());
+    let backup = join(base, "restored-backup");
+    let _ = fs::remove_dir_all(backup.as_str());
+    match open_only(dir.as_str()) {
+        Ok((mut s, _r)) => {
+            let _ = s.copy_to(backup.as_str(), now());
+            for _ in 0..3 {
+                let _ = add(&mut s, "mine");
+            }
+            // The log goes back to three batches, and somebody else writes three
+            // of the same size, so the file ends exactly where it did.
+            let _ = fs::write(log.as_str(), at_three.as_slice());
+            match open_only(dir.as_str()) {
+                Ok((mut o, _r)) => {
+                    for _ in 0..3 {
+                        let _ = add(&mut o, "ours");
+                    }
+                    check(t, o.log_bytes() == s.log_bytes() && o.position().number == s.position().number, "  (another history of the same length)");
+                }
+                Err(_) => check(t, false, "  open"),
+            }
+            let before = read_all(log.as_str());
+            check(t, changed(&mut s) && read_all(log.as_str()) == before, "  a handle that read the old history says Changed, and writes nothing");
+            // Longer batches, so that its old end is inside one of them.
+            let _ = fs::write(log.as_str(), at_three.as_slice());
+            match open_only(dir.as_str()) {
+                Ok((mut o, _r)) => {
+                    let _ = add(&mut o, "a much longer title than the one before, by far, so that the ends do not meet");
+                    for _ in 0..3 {
+                        let _ = add(&mut o, "and more");
+                    }
+                }
+                Err(_) => check(t, false, "  open"),
+            }
+            let before = read_all(log.as_str());
+            check(t, changed(&mut s) && read_all(log.as_str()) == before, "  and also when its old end falls inside a new batch");
+            check(t, count(&s, ROUNDS) == 6, "  what it had read stays readable");
+            // A backup made with copy_to, put in place.
+            copy(join(backup.as_str(), "store.log").as_str(), log.as_str());
+            copy(join(backup.as_str(), "store.snap").as_str(), snap.as_str());
+            check(t, changed(&mut s), "  an older copy_to backup put in place is Changed too");
+            let again = match open_only(dir.as_str()) {
+                Ok((mut o, _r)) => count(&o, ROUNDS) == 3 && add(&mut o, "goes on").is_ok(),
+                Err(_) => false,
+            };
+            check(t, again, "  and opening it again goes on from there");
+
+            // `s` still stands at six. The backup has one more; write on until
+            // the numbers meet, and then until they pass.
+            match open_only(dir.as_str()) {
+                Ok((mut o, _r)) => {
+                    let _ = add(&mut o, "five");
+                    let _ = add(&mut o, "six");
+                    let even = o.position().number == s.position().number;
+                    check(t, even && changed(&mut s), "  a backup written to until its number is the same is Changed");
+                    let _ = add(&mut o, "seven");
+                    check(t, changed(&mut s), "  and so is one that has gone further");
+                }
+                Err(_) => check(t, false, "  open"),
+            }
+        }
+        Err(_) => check(t, false, "  open"),
+    }
+
+    // A backup put in place under a program that keeps its `Writer`.
+    let dir = store_of(base, "restored-held", 3);
+    let backup = join(base, "restored-held-backup");
+    let _ = fs::remove_dir_all(backup.as_str());
+    match open_only(dir.as_str()) {
+        Ok((mut s, _r)) => {
+            let _ = s.copy_to(backup.as_str(), now());
+            let _ = add(&mut s, "four");
+            let snap = join(dir.as_str(), "store.snap");
+            let log = join(dir.as_str(), "store.log");
+            let kept = match s.write(now()) {
+                Ok(mut w) => {
+                    copy(join(backup.as_str(), "store.snap").as_str(), snap.as_str());
+                    copy(join(backup.as_str(), "store.log").as_str(), log.as_str());
+                    let no = match w.checkpoint() {
+                        Err(StoreError::Changed) => true,
+                        _ => false,
+                    };
+                    no && w.raise_ids(ROUNDS, 99).is_err()
+                }
+                Err(_) => false,
+            };
+            let same = read_all(snap.as_str()) == read_all(join(backup.as_str(), "store.snap").as_str());
+            check(t, kept && same, "  a writer held all along doesn't write a snapshot over it");
+        }
+        Err(_) => check(t, false, "  open"),
+    }
+
+    // Two histories that part after batch three, with the same numbers.
+    let a = store_of(base, "parted-a", 3);
+    let b = fresh(base, "parted-b");
+    for name in ["store.snap", "store.log"].iter() {
+        copy(join(a.as_str(), *name).as_str(), join(b.as_str(), *name).as_str());
+    }
+    match (open_only(a.as_str()), open_only(b.as_str())) {
+        (Ok((mut sa, _)), Ok((mut sb, _))) => {
+            let _ = add(&mut sa, "four a");
+            let _ = add(&mut sb, "four b");
+            let end = sb.log_bytes();
+            let _ = add(&mut sb, "five b");
+            let mut spliced = read_all(join(a.as_str(), "store.log").as_str());
+            match read_all(join(b.as_str(), "store.log").as_str()).get(end..) {
+                Some(five) => spliced.extend_from_slice(five),
+                None => {}
+            }
+            let _ = fs::write(join(a.as_str(), "store.log").as_str(), spliced.as_slice());
+            check(t, is_err(&open_only(a.as_str()), StoreError::Gap), "  a batch from a history that parted earlier is a Gap, though its number fits");
+        }
+        _ => check(t, false, "  open"),
+    }
+}
+
+/// A 0.1 log, made from a new one: the same effects, without id and number.
+#[unconfined]
+#[partial]
+fn old_log(t: &mut Tally, base: &str) {
+    println!("\nupgrading a damaged 0.1 log");
+    let from = store_of(base, "old-from", 4);
+    let batches = match rattle_journal::read_log(join(from.as_str(), "store.log").as_str()) {
+        Ok(r) => r.records,
+        Err(_) => Vec::new(),
+    };
+    let dir = fresh(base, "old-damaged");
+    let log = join(dir.as_str(), "store.log");
+    let mut ends: Vec<usize> = Vec::new();
+    for rec in batches.iter() {
+        match decode_batch(rec.as_slice()) {
+            Some(b) => {
+                let _ = rattle_journal::append(log.as_str(), encode_effects(&b.effects).as_slice());
+                ends.push(file_len(log.as_str()));
+            }
+            None => {}
+        }
+    }
+    let whole = read_all(log.as_str());
+    let mut kept: usize = 0;
+    for &end in ends.iter() {
+        // The length of the batch after this one; for the last, of the first.
+        let start = if end < whole.len() { end } else { 0 };
+        let _ = fs::write(log.as_str(), whole.as_slice());
+        rot(log.as_str(), start.saturating_add(1));
+        let bad = read_all(log.as_str());
+        let no = match Store::upgrade(dir.as_str(), &schema(), now()) {
+            Err(StoreError::Corrupt) => start > 0,
+            // With the first batch damaged, nothing says what the log is.
+            Err(StoreError::Undecodable) => start == 0,
+            _ => false,
+        };
+        if no && read_all(log.as_str()) == bad && fs::metadata(join(dir.as_str(), "store.snap").as_str()).is_err() {
+            kept = kept.saturating_add(1);
+        }
+    }
+    check(t, ends.len() == 4 && kept == 4, "  a damaged length anywhere is refused, and nothing is written");
+    let _ = fs::write(log.as_str(), whole.as_slice());
+    cut(log.as_str(), whole.len().saturating_sub(3));
+    let torn = match Store::upgrade(dir.as_str(), &schema(), now()) {
+        Ok(r) => r.batches == 3 && r.torn_bytes > 0,
+        Err(_) => false,
+    };
+    let three = match open_only(dir.as_str()) {
+        Ok((s, _r)) => count(&s, ROUNDS) == 3,
+        Err(_) => false,
+    };
+    check(t, torn && three, "  a last batch that a crash cut short is dropped, and reported");
+}
+
+/// Nothing others wrote goes by without the caller hearing of it.
+#[unconfined]
+#[partial]
+fn news(t: &mut Tally, base: &str) {
+    println!("\nnews");
+    let dir = store_of(base, "news", 1);
+    let (mut a, mut b) = match (open_only(dir.as_str()), open_only(dir.as_str())) {
+        (Ok((a, _)), Ok((b, _))) => (a, b),
+        _ => {
+            check(t, false, "  open");
+            return;
+        }
+    };
+    let _ = add(&mut a, "from a");
+    let mut own = Batch::new();
+    own.insert(ROUNDS, round(50, "from b", "takes"));
+    let done = save(&mut b, &own).is_ok();
+    let _ = add(&mut a, "from a again");
+    let told = match b.refresh(now()) {
+        Ok(r) => {
+            let mut keys: Vec<Vec<u8>> = Vec::new();
+            for e in r.effects.iter() {
+                match e {
+                    rattle_store::Effect::Set(_, row) => keys.push(row.key.clone()),
+                    rattle_store::Effect::Remove(_, _) => {}
+                }
+            }
+            let mut want: Vec<Vec<u8>> = Vec::new();
+            want.push(id(2));
+            want.push(id(50));
+            want.push(id(51));
+            !r.reloaded && keys == want
+        }
+        Err(_) => false,
+    };
+    check(t, done && told, "  what came in during a commit is told at the next refresh, in order");
+    let _ = add(&mut a, "one more");
+    let apart = match b.write(now()) {
+        Ok(mut w) => {
+            let first = w.take_news().effects.len();
+            let mut more = Batch::new();
+            more.insert(ROUNDS, round(60, "own", "takes"));
+            let ok = w.commit(&more).is_ok();
+            ok && first == 1 && w.take_news().effects.len() == 0
+        }
+        Err(_) => false,
+    };
+    check(t, apart, "  taken before a commit, it is apart from the caller's own");
+    let mut long = String::new();
+    while long.len() < 1500000 {
+        long.push_str("a long title ");
+    }
+    for _ in 0..3 {
+        let _ = add(&mut a, long.as_str());
+    }
+    let much = match b.refresh(now()) {
+        Ok(r) => r.reloaded && r.effects.len() == 0,
+        Err(_) => false,
+    };
+    check(t, much && count(&b, ROUNDS) == count(&a, ROUNDS), "  more than is worth keeping is told as a reload");
+    let _ = checkpoint(&mut a);
+    let mut more = Batch::new();
+    more.insert(ROUNDS, round(70, "own", "takes"));
+    let done = save(&mut b, &more).is_ok();
+    check(t, done && b.take_news().reloaded && !b.take_news().reloaded, "  and a reload during a commit is told once");
+}
+
+#[unconfined]
+#[partial]
+fn locked<T>(r: &Result<T, StoreError>) -> bool {
+    match r {
+        Err(StoreError::Locked) => true,
+        _ => false,
+    }
+}
+
+#[unconfined]
+#[partial]
+fn locks(t: &mut Tally, base: &str) {
+    println!("\nlocks");
+    let dir = store_of(base, "locks", 1);
+    let (mut a, mut b) = match (open_only(dir.as_str()), open_only(dir.as_str())) {
+        (Ok((a, _)), Ok((b, _))) => (a, b),
+        _ => {
+            check(t, false, "  open");
+            return;
+        }
+    };
+    {
+        let w = a.write(now());
+        check(t, w.is_ok() && locked(&b.write(now())), "  while one writes, a second writer is told Locked");
+        check(t, locked(&b.refresh(now())) && locked(&open_only(dir.as_str())), "  and so are readers");
+        check(t, last_writer(dir.as_str()) == Some(std::process::id()), "  and last_writer names the process");
+    }
+    check(t, b.write(now()).is_ok(), "  dropping the writer lets the next one in");
+    {
+        let r1 = lock_shared(dir.as_str(), now());
+        let r2 = lock_shared(dir.as_str(), now());
+        check(t, r1.is_ok() && r2.is_ok() && b.refresh(now()).is_ok(), "  readers don't keep each other out");
+        check(t, locked(&a.write(now())), "  but they keep a writer out");
+    }
+    check(t, a.write(now()).is_ok(), "  until they are done");
+}
+
+#[unconfined]
+#[partial]
+fn copies(t: &mut Tally, base: &str) {
+    println!("\ncopies");
+    let dir = store_of(base, "copy-from", 4);
+    let to = join(base, "copy-to");
+    let _ = fs::remove_dir_all(to.as_str());
+    match open_only(dir.as_str()) {
+        Ok((s, _r)) => {
+            let made = s.copy_to(to.as_str(), now()).is_ok();
+            let from = s.position();
+            match open_only(to.as_str()) {
+                Ok((mut c, r)) => {
+                    let p = c.position();
+                    let empty: Vec<u8> = Vec::new();
+                    check(
+                        t,
+                        made && r.snapshot_rows == 4 && r.batches == 0
+                            && s.state().scan(ROUNDS, empty.as_slice(), 100) == c.state().scan(ROUNDS, empty.as_slice(), 100)
+                            && c.state().next_id(ROUNDS) == Ok(Some(5)),
+                        "  a copy holds the same records and ids",
+                    );
+                    check(
+                        t,
+                        p.stamp.id == from.stamp.id && p.stamp.generation != from.stamp.generation && p.number == from.number,
+                        "  it is the same store at the same point, under its own generation",
+                    );
+                    check(t, match s.copy_to(to.as_str(), now()) { Err(StoreError::Exists) => true, _ => false }, "  a copy won't overwrite a store");
+                    let raised = match c.write(now()) {
+                        Ok(mut w) => w.raise_ids(ROUNDS, 1000).is_ok(),
+                        Err(_) => false,
+                    };
+                    let kept = match open_only(to.as_str()) {
+                        Ok((c, _r)) => c.state().next_id(ROUNDS) == Ok(Some(1001)) && count(&c, ROUNDS) == 4,
+                        Err(_) => false,
+                    };
+                    check(t, raised && kept, "  raise_ids moves the next id ahead, for good");
+                }
+                Err(_) => check(t, false, "  the copy opens"),
+            }
+        }
+        Err(_) => check(t, false, "  open"),
+    }
+}
+
+// ===========================================================================
+// Workers, for tests/procs/run.sh: `cases COMMAND DIR NUMBER`. Each does one
+// thing in its own process and says how it went by exit code.
+// ===========================================================================
+
+#[unconfined]
+#[partial]
+fn flush() {
+    let _ = io::stdout().flush();
+}
+
+#[unconfined]
+#[partial]
+fn work(cmd: &str, dir: &str, n: u64) -> Result<bool, StoreError> {
+    let wait = Duration::from_millis(20000);
+    if cmd == "create" {
+        let _ = Store::create(dir, &schema(), wait)?;
+        return Ok(true);
+    }
+    if cmd == "upgrade" {
+        let _ = Store::upgrade(dir, &schema(), wait)?;
+        return Ok(true);
+    }
+    if cmd == "hold-read" {
+        let _held = lock_shared(dir, wait)?;
+        println!("held");
+        flush();
+        std::thread::sleep(Duration::from_millis(n));
+        return Ok(true);
+    }
+    if cmd == "try-read" {
+        let _held = lock_shared(dir, Duration::from_millis(n))?;
+        return Ok(true);
+    }
+    let (mut s, _r) = Store::open(dir, &schema(), wait)?;
+    if cmd == "try-write" {
+        let _w = s.write(Duration::from_millis(n))?;
+        return Ok(true);
+    }
+    // Add n records, one batch each, with a snapshot now and then.
+    if cmd == "add" {
+        for i in 0..n {
+            let mut w = s.write(wait)?;
+            let next = match w.state().next_id(ROUNDS)? {
+                Some(x) => x,
+                None => return Ok(false),
+            };
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(next, "added", "takes"));
+            b.insert(POSTS, post(next, next, "a", "with it"));
+            w.commit(&b)?;
+            if i % 40 == 39 {
+                w.checkpoint()?;
+            }
+        }
+        return Ok(true);
+    }
+    // Add records until killed, saying each id once it is durable.
+    if cmd == "forever" {
+        loop {
+            let mut w = s.write(wait)?;
+            let next = match w.state().next_id(ROUNDS)? {
+                Some(x) => x,
+                None => return Ok(false),
+            };
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(next, "added", "takes"));
+            b.insert(POSTS, post(next, next, "a", "with it"));
+            w.commit(&b)?;
+            println!("{}", next);
+            flush();
+            if next % 25 == 0 {
+                w.checkpoint()?;
+            }
+        }
+    }
+    // Follow until n records are there; never see fewer than before, nor a
+    // record without the one written with it.
+    if cmd == "follow" {
+        let mut seen: usize = 0;
+        while (seen as u64) < n {
+            let _ = s.refresh(wait)?;
+            let c = count(&s, ROUNDS);
+            if c < seen || count(&s, POSTS) != c {
+                return Ok(false);
+            }
+            seen = c;
+        }
+        return Ok(true);
+    }
+    // Exactly the ids 1 to n, each with its post.
+    if cmd == "expect" {
+        let last = match s.state().next_id(ROUNDS)? {
+            Some(x) => x,
+            None => return Ok(false),
+        };
+        println!("{}", count(&s, ROUNDS));
+        let next_ok = match u64::try_from(last) {
+            Ok(x) => x == n.saturating_add(1),
+            Err(_) => false,
+        };
+        return Ok(count(&s, ROUNDS) as u64 == n && count(&s, POSTS) as u64 == n && next_ok);
+    }
+    if cmd == "count" {
+        println!("{}", count(&s, ROUNDS));
+        return Ok(count(&s, ROUNDS) == count(&s, POSTS));
+    }
+    // The posts, field by field, to compare with what 0.1 wrote.
+    if cmd == "posts" {
+        let from: Vec<u8> = Vec::new();
+        for row in s.state().scan(POSTS, from.as_slice(), 1000)?.iter() {
+            for v in row.fields.iter() {
+                match v {
+                    Value::Int(x) => print!("{} ", x),
+                    Value::Text(b) => {
+                        for c in b.iter() {
+                            print!("{}", *c as char);
+                        }
+                        print!(" ");
+                    }
+                    _ => print!("? "),
+                }
+            }
+        }
+        println!("");
+        return Ok(true);
+    }
+    if cmd == "total" {
+        let next = match s.state().next_id(ROUNDS)? {
+            Some(x) => x,
+            None => 0,
+        };
+        println!("{} {} {} {} {}", count(&s, ROUNDS), count(&s, POSTS), count(&s, TOKENS), count(&s, JOBS), next);
+        return Ok(true);
+    }
+    println!("unknown command");
+    Ok(false)
+}
+
+#[unconfined]
+#[partial]
+fn worker(args: &Vec<String>) -> ExitCode {
+    match (args.get(1), args.get(2), args.get(3)) {
+        (Some(cmd), Some(dir), Some(n)) => match n.as_str().parse::<u64>() {
+            Ok(n) => match work(cmd.as_str(), dir.as_str(), n) {
+                Ok(true) => ExitCode::SUCCESS,
+                Ok(false) => ExitCode::FAILURE,
+                Err(StoreError::Locked) => ExitCode::from(3),
+                Err(StoreError::OldFormat) => ExitCode::from(4),
+                Err(StoreError::NoStore) => ExitCode::from(5),
+                Err(why) => {
+                    println!("{:?}", why);
+                    ExitCode::from(6)
+                }
+            },
+            Err(_) => ExitCode::FAILURE,
+        },
+        _ => ExitCode::FAILURE,
+    }
+}
+
 #[unconfined]
 #[partial]
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 4 {
+        return worker(&args);
+    }
     let base = match args.get(1) {
         Some(a) => a.clone(),
         None => String::from("/tmp/rattle-store-test"),
@@ -317,7 +1306,7 @@ fn main() -> ExitCode {
 
         let mut b = Batch::new();
         b.insert(ROUNDS, round(1, "first", "takes"));
-        check(&mut t, s.commit(&b).is_ok(), "  insert a record");
+        check(&mut t, save(&mut s, &b).is_ok(), "  insert a record");
         let got = s.state().get(ROUNDS, id(1).as_slice());
         check(&mut t, got == Ok(Some(round(1, "first", "takes"))), "  get returns it, every field intact");
 
@@ -346,7 +1335,7 @@ fn main() -> ExitCode {
         let mut b = Batch::new();
         b.put(ROUNDS, round(1, "renamed", "reviews"));
         b.put(ROUNDS, round(2, "second", "takes"));
-        check(&mut t, s.commit(&b).is_ok(), "  put replaces one record and adds another");
+        check(&mut t, save(&mut s, &b).is_ok(), "  put replaces one record and adds another");
         check(
             &mut t,
             s.state().get(ROUNDS, id(1).as_slice()) == Ok(Some(round(1, "renamed", "reviews"))) && count(&s, ROUNDS) == 2,
@@ -393,7 +1382,7 @@ fn main() -> ExitCode {
         b.insert(JOBS, job(1, "carol", "take", "done"));
         b.insert(JOBS, job(1, "alice", "review", "done"));
         b.insert(JOBS, job(-5, "zed", "take", "done"));
-        check(&mut t, s.commit(&b).is_ok(), "  composite keys");
+        check(&mut t, save(&mut s, &b).is_ok(), "  composite keys");
         let mut k: Vec<Value> = Vec::new();
         k.push(Value::Int(1));
         k.push(text("alice"));
@@ -423,12 +1412,12 @@ fn main() -> ExitCode {
         b.insert(POSTS, post(2, 20, "a", "x"));
         b.insert(POSTS, post(3, 10, "b", "x"));
         b.insert(POSTS, post(4, 10, "c", "x"));
-        let _ = s.commit(&b);
+        let _ = save(&mut s, &b);
         check(&mut t, ids(&rows_by(&s, POSTS, 1, &Value::Int(10))) == list(&[1, 3, 4]), "  lookup by value returns every match, in key order");
         let mut b = Batch::new();
         b.update(POSTS, post(3, 20, "b", "moved"));
         b.delete(POSTS, id(4));
-        let _ = s.commit(&b);
+        let _ = save(&mut s, &b);
         check(&mut t, ids(&rows_by(&s, POSTS, 1, &Value::Int(10))) == list(&[1]), "  an update moves the entry and a delete removes it");
         check(&mut t, ids(&rows_by(&s, POSTS, 1, &Value::Int(20))) == list(&[2, 3]), "  and the new value finds the moved record");
 
@@ -436,17 +1425,17 @@ fn main() -> ExitCode {
         b.insert(TOKENS, token("alice", text("h1")));
         b.insert(TOKENS, token("bob", Value::Null));
         b.insert(TOKENS, token("carol", Value::Null));
-        check(&mut t, s.commit(&b).is_ok(), "  a unique column admits several Nulls");
+        check(&mut t, save(&mut s, &b).is_ok(), "  a unique column admits several Nulls");
         let mut b = Batch::new();
         b.insert(TOKENS, token("dave", text("h1")));
         check(&mut t, commit_is(&mut s, &b, StoreError::UniqueViolation), "  and refuses a second copy of a value");
         let mut b = Batch::new();
         b.put(TOKENS, token("alice", text("h1")));
-        check(&mut t, s.commit(&b).is_ok(), "  rewriting a record with its own unique value is allowed");
+        check(&mut t, save(&mut s, &b).is_ok(), "  rewriting a record with its own unique value is allowed");
         let mut b = Batch::new();
         b.delete(TOKENS, key1(&text("alice")));
         b.insert(TOKENS, token("dave", text("h1")));
-        check(&mut t, s.commit(&b).is_ok(), "  a value freed earlier in the same batch can be taken");
+        check(&mut t, save(&mut s, &b).is_ok(), "  a value freed earlier in the same batch can be taken");
         check(&mut t, rows_by(&s, TOKENS, 1, &text("h1")).len() == 1, "  and the index holds exactly one entry for it");
     }
 
@@ -462,7 +1451,7 @@ fn main() -> ExitCode {
         b.insert(ROUNDS, round(1, "r", "takes"));
         b.insert(POSTS, post(1, 1, "a", "take"));
         b.insert(JOBS, job(1, "a", "take", "queued"));
-        check(&mut t, s.commit(&b).is_ok(), "  a batch spanning three tables commits");
+        check(&mut t, save(&mut s, &b).is_ok(), "  a batch spanning three tables commits");
         check(
             &mut t,
             count(&s, ROUNDS) == 1 && count(&s, POSTS) == 1 && count(&s, JOBS) == 1,
@@ -493,13 +1482,13 @@ fn main() -> ExitCode {
         let mut b = Batch::new();
         b.insert(ROUNDS, round(5, "r5", "takes"));
         b.update(ROUNDS, round(5, "r5", "reviews"));
-        check(&mut t, s.commit(&b).is_ok(), "  later ops in a batch see earlier ones");
+        check(&mut t, save(&mut s, &b).is_ok(), "  later ops in a batch see earlier ones");
         check(&mut t, s.state().get(ROUNDS, id(5).as_slice()) == Ok(Some(round(5, "r5", "reviews"))), "  and the last write wins");
 
         check(&mut t, s.state().next_id(ROUNDS) == Ok(Some(6)), "  next_id is one past the largest key");
         let mut b = Batch::new();
         b.delete(ROUNDS, id(5));
-        let _ = s.commit(&b);
+        let _ = save(&mut s, &b);
         check(&mut t, s.state().next_id(ROUNDS) == Ok(Some(6)), "  and does not go back when that record is deleted");
     }
 
@@ -518,11 +1507,11 @@ fn main() -> ExitCode {
             };
             let mut b = Batch::new();
             b.insert(ROUNDS, round(1, "kept", "takes"));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
             first_end = s.log_bytes();
             let mut b = Batch::new();
             b.insert(ROUNDS, round(2, "lost", "takes"));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
         }
         cut(log.as_str(), first_end.saturating_add(11));
         match open(dir.as_str()) {
@@ -530,10 +1519,11 @@ fn main() -> ExitCode {
                 check(&mut t, has(&s, ROUNDS, id(1).as_slice()), "  a cut mid-record keeps every earlier batch");
                 check(&mut t, !has(&s, ROUNDS, id(2).as_slice()), "  and drops the torn one");
                 check(&mut t, r.torn_bytes == 11 && r.batches == 1, "  and reports how many bytes were torn");
-                check(&mut t, file_len(log.as_str()) == first_end, "  and cuts the log back to the last whole record");
+                check(&mut t, file_len(log.as_str()) == first_end.saturating_add(11), "  and, only having read, leaves the file as it was");
+                check(&mut t, s.write(now()).is_ok() && file_len(log.as_str()) == first_end, "  taking it for writing cuts the log back to the last whole record");
                 let mut b = Batch::new();
                 b.insert(ROUNDS, round(3, "after", "takes"));
-                let _ = s.commit(&b);
+                let _ = save(&mut s, &b);
             }
             Err(_) => check(&mut t, false, "  a torn tail opens"),
         }
@@ -559,14 +1549,14 @@ fn main() -> ExitCode {
             };
             let mut b = Batch::new();
             b.insert(ROUNDS, round(1, "before", "takes"));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
             first_end = s.log_bytes();
             let mut b = Batch::new();
             b.insert(ROUNDS, round(2, "r", "takes"));
             b.insert(POSTS, post(7, 2, "a", "p"));
             b.insert(JOBS, job(2, "a", "take", "queued"));
             b.update(ROUNDS, round(1, "changed", "decision"));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
             whole = s.log_bytes();
         }
         // Every cut point inside the second batch's record.
@@ -575,6 +1565,7 @@ fn main() -> ExitCode {
         while at < whole {
             let copy_dir = fresh(base.as_str(), "torn-batch-copy");
             copy(log.as_str(), join(copy_dir.as_str(), log_name).as_str());
+            copy(join(dir.as_str(), "store.snap").as_str(), join(copy_dir.as_str(), "store.snap").as_str());
             cut(join(copy_dir.as_str(), log_name).as_str(), at);
             match open(copy_dir.as_str()) {
                 Ok((s, _r)) => {
@@ -618,10 +1609,10 @@ fn main() -> ExitCode {
             };
             let mut b = Batch::new();
             b.insert(ROUNDS, round(1, "a", "takes"));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
             let mut b = Batch::new();
             b.insert(ROUNDS, round(2, "b", "takes"));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
         }
         let len = file_len(log.as_str());
         rot(log.as_str(), 20);
@@ -639,7 +1630,7 @@ fn main() -> ExitCode {
         }, "  (and flipping it back opens cleanly)");
 
         // A record that passes its checksum but is not a batch.
-        let dir = fresh(base.as_str(), "garbage");
+        let dir = store_of(base.as_str(), "garbage", 1);
         let _ = rattle_journal::append(join(dir.as_str(), log_name).as_str(), "not a batch".as_bytes());
         check(&mut t, is_err(&open(dir.as_str()), StoreError::Undecodable), "  a checksum-valid record that is not a batch is refused");
     }
@@ -657,11 +1648,11 @@ fn main() -> ExitCode {
             b.insert(POSTS, post(1, 10, "a", "x"));
             b.insert(POSTS, post(2, 20, "a", "x"));
             b.insert(POSTS, post(3, 10, "a", "x"));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
             let mut b = Batch::new();
             b.update(POSTS, post(2, 10, "a", "moved"));
             b.delete(POSTS, id(1));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
         }
         match open(dir.as_str()) {
             Ok((s, r)) => {
@@ -690,16 +1681,16 @@ fn main() -> ExitCode {
             b.insert(ROUNDS, round(7, "seven", "done"));
             b.insert(POSTS, post(1, 7, "a", "x"));
             b.insert(TOKENS, token("alice", text("h1")));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
             let mut b = Batch::new();
             b.delete(ROUNDS, id(7));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
             copy(log.as_str(), saved.as_str());
-            check(&mut t, s.checkpoint().is_ok(), "  checkpoint");
+            check(&mut t, checkpoint(&mut s).is_ok(), "  checkpoint");
             check(&mut t, s.log_bytes() == 0 && file_len(log.as_str()) == 0, "  empties the log");
             let mut b = Batch::new();
             b.insert(ROUNDS, round(2, "two", "takes"));
-            let _ = s.commit(&b);
+            let _ = save(&mut s, &b);
         }
         match open(dir.as_str()) {
             Ok((s, r)) => {
@@ -718,20 +1709,32 @@ fn main() -> ExitCode {
         // pre-checkpoint log back and replay it over the snapshot.
         copy(saved.as_str(), log.as_str());
         match open(dir.as_str()) {
-            Ok((s, r)) => check(
-                &mut t,
-                r.batches == 2
-                    && count(&s, ROUNDS) == 1
-                    && has(&s, ROUNDS, id(1).as_slice())
-                    && rows_by(&s, TOKENS, 1, &text("h1")).len() == 1,
-                "  a crash between snapshot and truncate replays harmlessly: effects are idempotent",
-            ),
+            Ok((mut s, r)) => {
+                check(
+                    &mut t,
+                    r.batches == 0
+                        && r.torn_bytes == 0
+                        && count(&s, ROUNDS) == 1
+                        && has(&s, ROUNDS, id(1).as_slice())
+                        && rows_by(&s, TOKENS, 1, &text("h1")).len() == 1,
+                    "  after a crash between snapshot and truncate, batches the snapshot holds are skipped by number",
+                );
+                let added = add(&mut s, "later");
+                let again = match open(dir.as_str()) {
+                    Ok((s, r)) => r.batches == 1 && count(&s, ROUNDS) == 2,
+                    Err(_) => false,
+                };
+                check(&mut t, added == Ok(8) && again, "  and the store goes on from there");
+            }
             Err(_) => check(&mut t, false, "  a crash between snapshot and truncate replays harmlessly"),
         }
         let snap = join(dir.as_str(), "store.snap");
         let snap_len = file_len(snap.as_str());
         cut(snap.as_str(), snap_len.saturating_sub(3));
-        check(&mut t, is_err(&open(dir.as_str()), StoreError::Undecodable), "  a snapshot missing its end is refused, never half-loaded");
+        check(&mut t, is_err(&open(dir.as_str()), StoreError::Undecodable), "  a snapshot missing its last bytes is refused, never half-loaded");
+        // The trailer is one frame: eight bytes of header, a tag, a count.
+        cut(snap.as_str(), snap_len.saturating_sub(17));
+        check(&mut t, is_err(&open(dir.as_str()), StoreError::Undecodable), "  and so is one that ends cleanly but without its trailer");
     }
     {
         let dir = fresh(base.as_str(), "schema");
@@ -742,14 +1745,14 @@ fn main() -> ExitCode {
             };
             let mut b = Batch::new();
             b.insert(ROUNDS, round(1, "one", "takes"));
-            let _ = s.commit(&b);
-            let _ = s.checkpoint();
+            let _ = save(&mut s, &b);
+            let _ = checkpoint(&mut s);
         }
         let mut other = schema();
         let _ = other.pop();
         check(
             &mut t,
-            match Store::open(dir.as_str(), other) {
+            match Store::open(dir.as_str(), &other, now()) {
                 Err(StoreError::SchemaMismatch) => true,
                 _ => false,
             },
@@ -762,7 +1765,7 @@ fn main() -> ExitCode {
         }
         check(
             &mut t,
-            match Store::open(dir.as_str(), bad) {
+            match Store::open(dir.as_str(), &bad, now()) {
                 Err(StoreError::BadSchema) => true,
                 _ => false,
             },
@@ -770,22 +1773,14 @@ fn main() -> ExitCode {
         );
     }
 
-    // ---- one writer --------------------------------------------------------
-    println!("\none writer");
-    {
-        let dir = fresh(base.as_str(), "lock");
-        match open(dir.as_str()) {
-            Ok((s, _r)) => {
-                {
-                    let second = open(dir.as_str());
-                    check(&mut t, is_err(&second, StoreError::Locked), "  a second open of a held directory is refused, not left waiting");
-                }
-                let _held = s;
-            }
-            Err(_) => check(&mut t, false, "  first open"),
-        }
-        check(&mut t, open(dir.as_str()).is_ok(), "  and succeeds once the first store is dropped");
-    }
+    missing_or_unreadable(&mut t, base.as_str());
+    several_handles(&mut t, base.as_str());
+    history_checks(&mut t, base.as_str());
+    restored_under(&mut t, base.as_str());
+    old_log(&mut t, base.as_str());
+    news(&mut t, base.as_str());
+    locks(&mut t, base.as_str());
+    copies(&mut t, base.as_str());
 
     if t.fails == 0 {
         println!("\nPASS --- {} cases, every one behaved as expected.", t.passes);
