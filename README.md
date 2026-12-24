@@ -107,8 +107,9 @@ makes a backup; `open_damaged` shows what comes before any damage.
 3. Check the report it returns against what you expect. 0.1.0 wrote no snapshot
    until its first checkpoint, so if one has been lost, the upgrade can't know:
    `snapshot_rows` is 0 and only later records are there.
-4. A 0.1.0 store that never held a record has nothing to upgrade, and `open`
-   and `upgrade` refuse it. Delete it and call `create`.
+4. A 0.1.0 store with an empty log and no snapshot is refused by `open` and
+   `upgrade`. If it never held a record, delete it and call `create`. If it
+   did, its snapshot has been lost: look for a backup.
 5. `open` takes `&schema` and a wait, and no longer creates: call `create`.
 6. `commit` and `checkpoint` are on the `Writer` that `write` returns.
    `Store::commit(&batch, wait)` does both steps for one batch. To keep others
@@ -198,7 +199,7 @@ pub enum StoreError {
 The pure core is public too, for tools and for anyone who wants different IO:
 `check_schema`, `encode_schema`, `check_record`, `encode_key_part`, `record_key`, `apply_batch`, `revert`, `replay`,
 `encode_effects`, `decode_effects`, `encode_batch`, `decode_batch`,
-`history_goes_on`, `snapshot_records`, `snapshot_stamp`, `load_snapshot`, `decide`, `follow` and
+`history_goes_on`, `old_history_goes_on`, `snapshot_records`, `snapshot_stamp`, `load_snapshot`, `decide`, `follow` and
 `recover_old`, all `#[total]`.
 
 | Op | Key present | Key absent |
@@ -227,7 +228,11 @@ missing from the *end* of the log. A process that had read them does see it.
 **Files put back under a running process are noticed.** Before it trusts its
 place in the log, `refresh` reads the last batch it knows again. If that is not
 there, or an older snapshot is, the answer is `Changed`: memory stays as it was,
-nothing is written, and the process has to open the store again.
+nothing is written, and the process has to open the store again. A `Writer`
+checks the files the same way before it writes. One case can't be seen: a copy
+that was put back and then written to until its *snapshot* is past what the
+process had read. That looks like any new snapshot, so stop the programs that
+use a store before you put a copy back.
 
 **Creating and opening are different calls.** `create` writes the snapshot and
 then an empty log. So a log without a snapshot always means the snapshot was
@@ -289,6 +294,8 @@ generation, so a process can tell "more was appended" from "the log was emptied
 and started again", and reads everything afresh in the second case. `Refreshed`
 says what came in, for a caller that keeps an index of its own. What comes in
 during a call that fails, or during `Store::commit`, is kept for the next one.
+Over 4 MiB of it is told as `reloaded` instead. A program that never asks can
+call `take_news` now and then and drop the result.
 
 **A plain read can be ahead of the disk.** If a process is killed after writing a
 batch and before its fsync, others see the batch, but a power cut could still
@@ -337,7 +344,7 @@ guards in the pure core are run-time clamps rather than proved facts (for
 example, a search result reused as an insert position is bounds-checked again).
 They cost a comparison and keep the proofs to bounds and measures.
 
-**Tested:** 107 cases in one process, and 18 checks with several. All
+**Tested:** 132 cases in one process, and 25 checks with several. All
 self-checking, non-zero exit on any failure.
 
 ```bash
@@ -353,18 +360,21 @@ are then skipped, and say so.
 | Records, keys, types | insert and get; **duplicate primary key** refused with the original untouched and nothing logged; **missing key** on get (`None`), update and delete; put as upsert; wrong type, wrong arity, `Null` in a non-null column, unknown table; lookup on an unindexed column; composite keys, their uniqueness, and key order with negatives first |
 | Secondary indexes | lookup returns every match in key order; updates move entries and deletes remove them; unique columns admit many `Null`s, refuse a duplicate, allow rewriting a record's own value, and allow taking a value freed earlier in the same batch |
 | Batches | **a batch spanning three tables**; a batch whose last op fails leaves no earlier op visible in any table or index and writes nothing; later ops see earlier ones; `next_id` never goes back |
-| **Crash simulation** | **torn tail mid-record**: earlier batches kept, torn one dropped, torn bytes reported, the file left alone by a reader and cut back by a writer, and a later write read back rather than lost; **torn tail mid-batch**: a cut at *every byte* of a four-op, three-table batch leaves none of it; **corruption told apart from a torn tail**: a flipped bit is `Corrupt`, `open` refuses, and the log is left byte-for-byte; a checksum-valid record that isn't a batch is `Undecodable` |
+| **Crash simulation** | **torn tail mid-record**: earlier batches kept, torn one dropped, torn bytes reported, the file left alone by a reader and cut back by a writer, and a later write read back rather than lost; **torn tail mid-batch**: a cut at *every byte* of a four-op, three-table batch leaves none of it; **corruption told apart from a torn tail**: a flipped bit is `Corrupt`, in a length field too, `open` refuses, and the log is left byte-for-byte; a checksum-valid record that isn't a batch is `Undecodable` |
 | Recovery and checkpoints | **index rebuilt after recovery**, moves and deletes included; **checkpoint, then recover** (snapshot plus later log, high-water id, indexes rebuilt from the snapshot); in the crash window between snapshot and truncate, batches the snapshot holds are skipped by number, and the store goes on; a snapshot missing its end is refused; a different schema is `SchemaMismatch`; a schema with no key is `BadSchema` |
 | **Missing or unreadable** | a missing or empty directory is `NoStore`, and stays as it was; a missing snapshot, a missing log, a folder in place of either, a file that opens but can't be read, and no permission on either file or on the directory are all refused; `create` won't touch an existing store or a log without a snapshot, and can be run again after a crash cut it short; a store that may only be read opens |
 | Several handles | a refresh brings in what others wrote; a writer refreshes first, so ids don't collide; a new snapshot is noticed even when the new log has outgrown the old |
-| Identity and history | another store in the same place, or its log; a log that lost what was already read; a batch missing from the middle, or there twice; damage met while following; a batch that doesn't fit the schema is refused whole |
+| Identity and history | another store in the same place, or its log; a log that lost what was already read; a batch missing from the middle, or there twice; a batch from a history that parted; files put back from a copy under an open handle or a held writer; damage met while following; a batch that doesn't fit the schema is refused whole |
 | Locks, copies | one writer or many readers; a copy has the same records and ids; `raise_ids` lasts |
-| **Several processes** | four writers and two followers at once lose nothing and reuse no id; after 25 `kill -9`s in the middle of writes every acknowledged record is there, and at most one more; a waiting writer goes before new readers; a killed holder frees the lock; stores written by the real 0.1.0 program upgrade with everything in them |
+| **Several processes** | four writers and two followers at once lose nothing and reuse no id; after 25 `kill -9`s in the middle of writes every acknowledged record is there, and at most one more; a waiting writer goes before new readers; a killed holder frees the lock; stores written by the real 0.1.0 program upgrade with everything in them, also when the first try was cut short |
 
 The suite was checked against planted bugs. In 0.1.0: no rollback, corruption
 treated as a torn tail, no index rebuild after loading a snapshot, and one
 journal record per op. In 0.2.0: `open` creating a store, writing without
-refreshing, not noticing a new snapshot, not checking batch numbers, and no gate.
+refreshing, not noticing a new snapshot, not checking batch numbers or which
+batch came before, no gate, trusting an old place in the log, cutting a tail
+that holds later batches (in 0.2 logs and in 0.1 logs), an empty log without a
+snapshot taken for no store, and news dropped by `commit`.
 Each made specific cases fail, with a non-zero exit.
 
 ## Limits
