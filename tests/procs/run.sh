@@ -35,15 +35,19 @@ writers() {
   "$cases" expect "$d" 400 >/dev/null; is $? 0 "and exactly their 400 records are there, no id used twice"
 }
 killed() {
-  d=$top/kill; "$cases" create "$d" 0; bad=0; last=0
+  d=$top/kill; "$cases" create "$d" 0; bad=0; have=0; silent=0
   for i in $(seq 1 25); do
     "$cases" forever "$d" 0 > "$top/said" & p=$!
     sleep "0.$((RANDOM % 25 + 5))"; kill -9 $p; wait $p 2>/dev/null; [ $? = 137 ] || { bad=$((bad+1)); echo "     round $i: it ended by itself"; }
     # the last complete line is the last id reported as durable
-    said=$(awk 'NF{print $1}' "$top/said" | tail -1); [ -n "$said" ] && last=$said
+    said=$(awk 'NF{print $1}' "$top/said" | tail -1)
+    # killed before it reported anything: then what was there before must be
+    last=${said:-$have}; [ -n "$said" ] || silent=$((silent+1))
+    [ "$last" -ge "$have" ] || { bad=$((bad+1)); echo "     round $i: said $last after $have"; }
     have=$("$cases" count "$d" 0) || bad=$((bad+1))
     { [ "$have" -ge "$last" ] && [ "$have" -le $((last+1)) ]; } || { bad=$((bad+1)); echo "     round $i: said $last, have $have"; }
   done
+  echo "     ($silent of the 25 were killed before their first report)"
   [ "$have" -ge 100 ]; ok $? "the killed writers did write ($have records)"
   is $bad 0 "after 25 kill -9s in the middle of writes, every acknowledged record is there and at most one more"
   "$cases" expect "$d" "$have" >/dev/null; is $? 0 "and the ids have no holes ($have records)"
