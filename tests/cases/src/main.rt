@@ -505,6 +505,9 @@ fn missing_or_unreadable(t: &mut Tally, base: &str) {
     check(t, refused(dir.as_str()), "  or, cut short later, a store without a log, which is refused");
 
     let mut n: usize = 0;
+    // Only Linux has this file, which opens but can't be read from its start.
+    let linux = fs::File::open("/proc/self/mem").is_ok();
+    let wanted: usize = if linux { 4 } else { 2 };
     let files: [&str; 2] = ["store.snap", "store.log"];
     for name in files.iter() {
         let dir = store_of(base, "folder", 2);
@@ -513,6 +516,9 @@ fn missing_or_unreadable(t: &mut Tally, base: &str) {
         let _ = fs::create_dir_all(path.as_str());
         if fs::read_dir(path.as_str()).is_ok() && unreadable(dir.as_str()) {
             n = n.saturating_add(1);
+        }
+        if !linux {
+            continue;
         }
         // Reading this file from its start is an IO error, for root too.
         let dir = store_of(base, "read-error", 2);
@@ -523,7 +529,7 @@ fn missing_or_unreadable(t: &mut Tally, base: &str) {
             n = n.saturating_add(1);
         }
     }
-    check(t, n == 4, "  a folder in place of a file, and a file that opens but can't be read, are refused");
+    check(t, n == wanted, "  a folder in place of a file, and on Linux a file that opens but can't be read, are refused");
 
     let dir = store_of(base, "denied", 2);
     let snap = join(dir.as_str(), "store.snap");
@@ -1168,6 +1174,36 @@ fn work(cmd: &str, dir: &str, n: u64) -> Result<bool, StoreError> {
     let (mut s, _r) = Store::open(dir, &schema(), wait)?;
     if cmd == "try-write" {
         let _w = s.write(Duration::from_millis(n))?;
+        return Ok(true);
+    }
+    // Ask for the lock in vain, and stay. A thread of this process may still wait for it.
+    if cmd == "give-up" {
+        // Time for others to take the lock: opening the store needs it, too.
+        println!("open");
+        flush();
+        std::thread::sleep(Duration::from_millis(600));
+        let locked = match s.write(Duration::from_millis(n)) {
+            Err(StoreError::Locked) => true,
+            _ => false,
+        };
+        println!("held");
+        flush();
+        std::thread::sleep(Duration::from_secs(5));
+        return Ok(locked);
+    }
+    // Add 100 records in a name of its own.
+    if cmd == "crowd" {
+        for _ in 0..100 {
+            let mut w = s.write(wait)?;
+            let next = match w.state().next_id(ROUNDS)? {
+                Some(x) => x,
+                None => return Ok(false),
+            };
+            let mut b = Batch::new();
+            b.insert(ROUNDS, round(next, "added", "takes"));
+            b.insert(POSTS, post(next, next, format!("w{}", n).as_str(), "with it"));
+            w.commit(&b)?;
+        }
         return Ok(true);
     }
     // Add n records, one batch each, with a snapshot now and then.

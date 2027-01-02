@@ -32,6 +32,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io;
 use std::io::{Read, Seek, SeekFrom};
 use std::string::String;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::vec::Vec;
 
@@ -1951,7 +1952,6 @@ fn lock_file(path: &str) -> Result<File, StoreError> {
 #[partial]
 #[unconfined]
 fn lock_within(file: &File, exclusive: bool, start: &Instant, wait: Duration) -> Result<(), StoreError> {
-    let mut pause: u64 = 1;
     loop {
         let got = if exclusive { file.try_lock() } else { file.try_lock_shared() };
         match got {
@@ -1962,8 +1962,60 @@ fn lock_within(file: &File, exclusive: bool, start: &Instant, wait: Duration) ->
         if start.elapsed() >= wait {
             return Err(StoreError::Locked);
         }
-        std::thread::try_sleep(Duration::from_millis(pause)).map_err(io_err)?;
-        pause = if pause < 16 { pause * 2 } else { 20 };
+        // Mostly one process at a time waits here, the one that has the gate, so it may ask often.
+        std::thread::try_sleep(Duration::from_millis(1)).map_err(io_err)?;
+    }
+}
+
+/// Takes the gate, waiting at most `wait` from `start`. The system queues those who wait, so
+/// nobody is passed over again and again. That can only be had without a limit on the time,
+/// so a thread waits: if the time is over, it gives the gate back as soon as it has it.
+/// Where no thread can be had, this asks again and again instead, outside the queue.
+/// So it does where the system isn't Linux: a Mac hands the lock even to a process that was
+/// stopped while it waited, and then nobody else gets on. Linux passes over that one. Only
+/// Linux has /proc; without it, asking is the safe way.
+#[partial]
+#[unconfined]
+fn take_gate(path: &str, start: &Instant, wait: Duration) -> Result<File, StoreError> {
+    let gate = lock_file(path)?;
+    match gate.try_lock() {
+        Ok(()) => return Ok(gate),
+        Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(e)) => return Err(io_err(e)),
+    }
+    if start.elapsed() >= wait {
+        return Err(StoreError::Locked);
+    }
+    if std::fs::metadata("/proc/self").is_err() {
+        lock_within(&gate, true, start, wait)?;
+        return Ok(gate);
+    }
+    let place: Arc<Mutex<Option<Result<File, StoreError>>>> = Arc::new(Mutex::new(None));
+    let there = place.clone();
+    let waiting = std::thread::current();
+    let helper = std::thread::Builder::new()
+        .spawn(move || {
+            let done = match gate.lock() {
+                Ok(()) => Ok(gate),
+                Err(e) => Err(io_err(e)),
+            };
+            *there.lock() = Some(done);
+            waiting.unpark();
+        });
+    if helper.is_err() {
+        let gate = lock_file(path)?;
+        lock_within(&gate, true, start, wait)?;
+        return Ok(gate);
+    }
+    loop {
+        if let Some(done) = place.lock().take() {
+            return done;
+        }
+        let left = wait.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            return Err(StoreError::Locked);
+        }
+        std::thread::park_timeout(left);
     }
 }
 
@@ -1974,8 +2026,7 @@ fn lock_within(file: &File, exclusive: bool, start: &Instant, wait: Duration) ->
 #[unconfined]
 fn take_lock(paths: &Paths, exclusive: bool, wait: Duration) -> Result<File, StoreError> {
     let start = Instant::now();
-    let gate = lock_file(paths.gate.as_str())?;
-    lock_within(&gate, true, &start, wait)?;
+    let _gate = take_gate(paths.gate.as_str(), &start, wait)?;
     let main = lock_file(paths.lock.as_str())?;
     lock_within(&main, exclusive, &start, wait)?;
     if exclusive {

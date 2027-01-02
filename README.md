@@ -16,7 +16,7 @@ value, or for a range of keys, and you compose anything else in your own code.
 ## Use
 
 ```starlark
-bazel_dep(name = "rattle_store", version = "0.2.1")
+bazel_dep(name = "rattle_store", version = "0.2.2")
 ```
 
 ```rattle
@@ -77,6 +77,18 @@ let newest = store.state().scan_back(ROUNDS, 5)?;                 // ORDER BY id
 A store is a directory holding `store.snap` (the last snapshot), `store.log`
 (the batches since), `store.snap.new` (scratch), and `store.lock` and
 `store.gate`. Never delete the last two while anything has the store open.
+
+## Changes in 0.2.2
+
+On Linux those who wait for the store are queued by the kernel. Until now each asked
+again in growing pauses, so with many writers some were passed over for seconds. On a
+Mac they still ask, but every millisecond: its kernel would hand the lock to a process
+that was stopped while it waited, and hold up all others. The format, the calls and
+their answers are the same.
+
+An older version may use the same store meanwhile, and nothing is lost. It asks in its
+own way and isn't queued, so it may wait some seconds when many others write without a
+break: start programs that still run an older version again.
 
 ## Changes in 0.2.1
 
@@ -304,9 +316,11 @@ is SQLite's `AUTOINCREMENT`, not its rowid.
 
 **No lock is held between calls.** Readers share the lock for the moment they
 read; a writer has it alone. Everyone first passes a second lock, the gate, and
-a waiting writer keeps it, so a stream of readers can't shut writers out. Each
-call says how long it will wait and then answers `Locked`. The kernel releases
-the locks of a process that dies.
+a waiting writer keeps it, so a stream of readers can't shut writers out. On Linux
+those who wait for the gate are queued by the kernel, so nobody is passed over
+again and again. Each call says how long it will wait and then answers `Locked`; a
+thread of it may wait a little longer, and lets go as soon as it has the gate.
+The kernel releases the locks of a process that dies.
 
 **Following is cheap.** `refresh` reads the snapshot's first record, the last
 batch already known, and the bytes appended since. Each snapshot gets a random

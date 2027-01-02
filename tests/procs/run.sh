@@ -10,10 +10,11 @@
 # Run it as an ordinary user: root may read anything, so the permission cases
 # would be skipped too. Takes about 20 seconds.
 set -u
-cases=$(realpath -e "$1") || exit 2
-old=; if [ $# -gt 1 ]; then old=$(realpath -e "$2") || exit 2; fi
+cases=$(realpath "$1") || exit 2
+old=; if [ $# -gt 1 ]; then old=$(realpath "$2") || exit 2; fi
 top=$(mktemp -d); trap 'rm -rf "$top"' EXIT
 fails=0; passes=0
+command -v timeout >/dev/null || timeout() { perl -e 'alarm shift; exec @ARGV' "$@"; } # a Mac has none
 ok() { if [ "$1" = 0 ]; then echo "ok   $2"; passes=$((passes+1)); else echo "FAIL $2"; fails=$((fails+1)); fi; }
 is() { [ "$1" = "$2" ]; ok $? "$3 ($1)"; }
 
@@ -83,6 +84,43 @@ gate() {
   kill -9 $r; wait $r 2>/dev/null
   "$cases" try-write "$d" 100; is $? 0 "and free as soon as the holder is killed"
 }
+turns() {
+  d=$top/turns; "$cases" create "$d" 0; pids=
+  for n in 1 2 3 4 5 6 7 8; do "$cases" crowd "$d" $n & pids="$pids $!"; done
+  bad=0; for p in $pids; do wait "$p" || bad=$((bad+1)); done
+  is $bad 0 "eight writers at once all finish"
+  # in the order of the ids: how many of the others came between two of one writer's own
+  most=$("$cases" posts "$d" 0 | tr ' ' '\n' | grep '^w[1-8]$' | awk '{ n++; if ($1 in last && n - last[$1] > most) most = n - last[$1]; last[$1] = n } END { print n, most }')
+  is "${most% *}" 800 "and each record is there"
+  echo "     (at most ${most#* } came between two of one writer)"
+  if [ "$(uname)" = Linux ]; then
+    [ "${most#* }" -le 60 ]; ok $? "and nobody was passed over again and again"
+  else echo "skip nobody is queued on this system"; fi
+  "$cases" give-up "$d" 200 > "$top/gave" & left=$!
+  for _ in $(seq 500); do grep -q open "$top/gave" && break; sleep 0.02; done
+  "$cases" hold-read "$d" 1500 > "$top/held3" & r=$!
+  waitfor "$top/held3"
+  "$cases" try-write "$d" 8000 & w=$!
+  waitfor "$top/gave"
+  wait $r; wait $w; is $? 0 "a writer that waits gets the lock"
+  "$cases" try-write "$d" 1000; is $? 0 "and the next one too, though one that gave up still runs"
+  wait $left; is $? 0 "which was told Locked in its time"
+  # One that waits is stopped, and not ended: the others go on.
+  "$cases" hold-read "$d" 1000 > "$top/held6" & r=$!
+  waitfor "$top/held6"
+  "$cases" try-write "$d" 8000 & w=$!; sleep 0.2
+  "$cases" try-write "$d" 8000 & left=$!; sleep 0.2
+  kill -STOP $left
+  "$cases" try-write "$d" 4000; is $? 0 "one that is stopped while it waits holds nobody up"
+  kill -CONT $left; wait $r $w; wait $left; is $? 0 "and gets the lock itself when it goes on"
+  if [ "$(uname)" != Linux ]; then echo "skip only Linux counts threads in ulimit -u"; return; fi
+  # A reader holds the store and a writer the gate, so the next one has to wait for the gate.
+  "$cases" hold-read "$d" 1000 > "$top/held5" & r=$!
+  waitfor "$top/held5"
+  "$cases" try-write "$d" 8000 & w=$!; sleep 0.3
+  (ulimit -u 1; exec "$cases" try-write "$d" 8000); is $? 0 "a program that may start no thread waits, too"
+  wait $r $w
+}
 upgrade() {
   "$cases" count "$top/none" 0; is $? 5 "a directory that isn't there is NoStore"
   if [ -z "$old" ]; then echo "skip upgrade from 0.1: no 0.1 program given"; return; fi
@@ -115,7 +153,7 @@ END
   "$cases" upgrade "$top/old/checkpoint" 0 >/dev/null; is $? 6 "a damaged 0.1 snapshot is refused, not upgraded"
 }
 
-groups="in_process writers killed faults gate upgrade"
+groups="in_process writers killed faults gate turns upgrade"
 for g in $groups; do ( $g > "$top/$g.out" 2>&1; echo "$passes $fails" > "$top/$g.sum" ) & done; wait
 for g in $groups; do echo "== $g"; cat "$top/$g.out"; p=0; f=1; [ -s "$top/$g.sum" ] && read -r p f < "$top/$g.sum"; [ "$p$f" = 01 ] && echo "FAIL group $g did not finish"; passes=$((passes+p)); fails=$((fails+f)); done
 echo; if [ $fails = 0 ]; then echo "PASS --- $passes checks"; else echo "FAILED --- $fails of $((passes+fails)) checks"; exit 1; fi
