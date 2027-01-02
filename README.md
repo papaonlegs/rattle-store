@@ -319,7 +319,8 @@ read; a writer has it alone. Everyone first passes a second lock, the gate, and
 a waiting writer keeps it, so a stream of readers can't shut writers out. On Linux
 those who wait for the gate are queued by the kernel, so nobody is passed over
 again and again. Each call says how long it will wait and then answers `Locked`; a
-thread of it may wait a little longer, and lets go as soon as it has the gate.
+thread of it may wait longer, and lets go as soon as it has the gate. At most sixteen
+such threads wait in one process; a call beyond that asks every millisecond.
 The kernel releases the locks of a process that dies.
 
 **Following is cheap.** `refresh` reads the snapshot's first record, the last

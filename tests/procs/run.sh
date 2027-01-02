@@ -120,6 +120,22 @@ turns() {
   "$cases" try-write "$d" 8000 & w=$!; sleep 0.3
   (ulimit -u 1; exec "$cases" try-write "$d" 8000); is $? 0 "a program that may start no thread waits, too"
   wait $r $w
+  "$cases" give-up-often "$d" 10 > "$top/often" & left=$!
+  for _ in $(seq 500); do grep -q open "$top/often" && break; sleep 0.02; done
+  "$cases" hold-read "$d" 2500 > "$top/held7" & r=$!
+  waitfor "$top/held7"
+  "$cases" try-write "$d" 8000 & w=$!
+  wait $left; is $? 0 "sixty calls that give up leave sixteen threads at most ($(tail -1 "$top/often"))"
+  wait $r $w
+  # A signal that the program handles ends a wait in the system early; strace says so here.
+  if ! strace -V >/dev/null 2>&1; then echo "skip no strace, so no wait can be interrupted"; return; fi
+  "$cases" hold-read "$d" 1000 > "$top/held8" & r=$!
+  waitfor "$top/held8"
+  "$cases" try-write "$d" 8000 & w=$!; sleep 0.3
+  strace -f -o "$top/interrupted" -e trace=flock -e inject=flock:error=EINTR:when=1 "$cases" try-write "$d" 8000
+  is $? 0 "a wait that is interrupted goes on"
+  is "$(grep -c 'LOCK_EX) .*EINTR' "$top/interrupted" | sed 's/^[1-9].*/some/')" some "and it was"
+  wait $r $w
 }
 upgrade() {
   "$cases" count "$top/none" 0; is $? 5 "a directory that isn't there is NoStore"

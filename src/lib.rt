@@ -1957,6 +1957,7 @@ fn lock_within(file: &File, exclusive: bool, start: &Instant, wait: Duration) ->
         match got {
             Ok(()) => return Ok(()),
             Err(TryLockError::WouldBlock) => {}
+            Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(TryLockError::Error(e)) => return Err(io_err(e)),
         }
         if start.elapsed() >= wait {
@@ -1967,10 +1968,33 @@ fn lock_within(file: &File, exclusive: bool, start: &Instant, wait: Duration) ->
     }
 }
 
+/// How many threads of this process may wait for a gate at the same moment. One whose call
+/// has given up stays until it gets the gate, which can take as long as a stopped process
+/// has it; a program that runs for long would collect them.
+const MOST_WAITING: usize = 16;
+
+static WAITING: Mutex<usize> = Mutex::new(0);
+
+/// Counts one more thread that waits, unless there are enough.
+fn one_more_waits() -> bool {
+    let mut waiting = WAITING.lock();
+    if *waiting >= MOST_WAITING {
+        return false;
+    }
+    *waiting = waiting.saturating_add(1);
+    true
+}
+
+fn one_less_waits() {
+    let mut waiting = WAITING.lock();
+    *waiting = waiting.saturating_sub(1);
+}
+
 /// Takes the gate, waiting at most `wait` from `start`. The system queues those who wait, so
 /// nobody is passed over again and again. That can only be had without a limit on the time,
 /// so a thread waits: if the time is over, it gives the gate back as soon as it has it.
-/// Where no thread can be had, this asks again and again instead, outside the queue.
+/// Where no thread can be had, or `MOST_WAITING` are there, this asks again and again
+/// instead, outside the queue.
 /// So it does where the system isn't Linux: a Mac hands the lock even to a process that was
 /// stopped while it waited, and then nobody else gets on. Linux passes over that one. Only
 /// Linux has /proc; without it, asking is the safe way.
@@ -1981,12 +2005,13 @@ fn take_gate(path: &str, start: &Instant, wait: Duration) -> Result<File, StoreE
     match gate.try_lock() {
         Ok(()) => return Ok(gate),
         Err(TryLockError::WouldBlock) => {}
+        Err(TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => {}
         Err(TryLockError::Error(e)) => return Err(io_err(e)),
     }
     if start.elapsed() >= wait {
         return Err(StoreError::Locked);
     }
-    if std::fs::metadata("/proc/self").is_err() {
+    if std::fs::metadata("/proc/self").is_err() || !one_more_waits() {
         lock_within(&gate, true, start, wait)?;
         return Ok(gate);
     }
@@ -1995,14 +2020,20 @@ fn take_gate(path: &str, start: &Instant, wait: Duration) -> Result<File, StoreE
     let waiting = std::thread::current();
     let helper = std::thread::Builder::new()
         .spawn(move || {
-            let done = match gate.lock() {
-                Ok(()) => Ok(gate),
-                Err(e) => Err(io_err(e)),
+            let done = loop {
+                match gate.lock() {
+                    Ok(()) => break Ok(gate),
+                    // A signal that the program handles itself ends the waiting early.
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => break Err(io_err(e)),
+                }
             };
+            one_less_waits();
             *there.lock() = Some(done);
             waiting.unpark();
         });
     if helper.is_err() {
+        one_less_waits();
         let gate = lock_file(path)?;
         lock_within(&gate, true, start, wait)?;
         return Ok(gate);
