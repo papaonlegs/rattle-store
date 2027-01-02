@@ -1971,6 +1971,9 @@ fn lock_within(file: &File, exclusive: bool, start: &Instant, wait: Duration) ->
 /// nobody is passed over again and again. That can only be had without a limit on the time,
 /// so a thread waits: if the time is over, it gives the gate back as soon as it has it.
 /// Where no thread can be had, this asks again and again instead, outside the queue.
+/// So it does where the system isn't Linux: a Mac hands the lock even to a process that was
+/// stopped while it waited, and then nobody else gets on. Linux passes over that one. Only
+/// Linux has /proc; without it, asking is the safe way.
 #[partial]
 #[unconfined]
 fn take_gate(path: &str, start: &Instant, wait: Duration) -> Result<File, StoreError> {
@@ -1982,6 +1985,10 @@ fn take_gate(path: &str, start: &Instant, wait: Duration) -> Result<File, StoreE
     }
     if start.elapsed() >= wait {
         return Err(StoreError::Locked);
+    }
+    if std::fs::metadata("/proc/self").is_err() {
+        lock_within(&gate, true, start, wait)?;
+        return Ok(gate);
     }
     let place: Arc<Mutex<Option<Result<File, StoreError>>>> = Arc::new(Mutex::new(None));
     let there = place.clone();

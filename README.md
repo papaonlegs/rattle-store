@@ -80,9 +80,11 @@ A store is a directory holding `store.snap` (the last snapshot), `store.log`
 
 ## Changes in 0.2.2
 
-Those who wait for the store are queued by the kernel. Until now each asked again
-in growing pauses, so with many writers some were passed over for seconds. The
-format, the calls and their answers are the same.
+On Linux those who wait for the store are queued by the kernel. Until now each asked
+again in growing pauses, so with many writers some were passed over for seconds. On a
+Mac they still ask, but every millisecond: its kernel would hand the lock to a process
+that was stopped while it waited, and hold up all others. The format, the calls and
+their answers are the same.
 
 An older version may use the same store meanwhile, and nothing is lost. It asks in its
 own way and isn't queued, so it may wait some seconds when many others write without a
@@ -314,9 +316,9 @@ is SQLite's `AUTOINCREMENT`, not its rowid.
 
 **No lock is held between calls.** Readers share the lock for the moment they
 read; a writer has it alone. Everyone first passes a second lock, the gate, and
-a waiting writer keeps it, so a stream of readers can't shut writers out. Those
-who wait for the gate are queued by the kernel, so nobody is passed over again
-and again. Each call says how long it will wait and then answers `Locked`; a
+a waiting writer keeps it, so a stream of readers can't shut writers out. On Linux
+those who wait for the gate are queued by the kernel, so nobody is passed over
+again and again. Each call says how long it will wait and then answers `Locked`; a
 thread of it may wait a little longer, and lets go as soon as it has the gate.
 The kernel releases the locks of a process that dies.
 

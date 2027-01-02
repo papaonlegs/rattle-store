@@ -93,7 +93,9 @@ turns() {
   most=$("$cases" posts "$d" 0 | tr ' ' '\n' | grep '^w[1-8]$' | awk '{ n++; if ($1 in last && n - last[$1] > most) most = n - last[$1]; last[$1] = n } END { print n, most }')
   is "${most% *}" 800 "and each record is there"
   echo "     (at most ${most#* } came between two of one writer)"
-  [ "${most#* }" -le 60 ]; ok $? "and nobody was passed over again and again"
+  if [ "$(uname)" = Linux ]; then
+    [ "${most#* }" -le 60 ]; ok $? "and nobody was passed over again and again"
+  else echo "skip nobody is queued on this system"; fi
   "$cases" give-up "$d" 200 > "$top/gave" & left=$!
   for _ in $(seq 500); do grep -q open "$top/gave" && break; sleep 0.02; done
   "$cases" hold-read "$d" 1500 > "$top/held3" & r=$!
@@ -103,6 +105,14 @@ turns() {
   wait $r; wait $w; is $? 0 "a writer that waits gets the lock"
   "$cases" try-write "$d" 1000; is $? 0 "and the next one too, though one that gave up still runs"
   wait $left; is $? 0 "which was told Locked in its time"
+  # One that waits is stopped, and not ended: the others go on.
+  "$cases" hold-read "$d" 1000 > "$top/held6" & r=$!
+  waitfor "$top/held6"
+  "$cases" try-write "$d" 8000 & w=$!; sleep 0.2
+  "$cases" try-write "$d" 8000 & left=$!; sleep 0.2
+  kill -STOP $left
+  "$cases" try-write "$d" 4000; is $? 0 "one that is stopped while it waits holds nobody up"
+  kill -CONT $left; wait $r $w; wait $left; is $? 0 "and gets the lock itself when it goes on"
   if [ "$(uname)" != Linux ]; then echo "skip only Linux counts threads in ulimit -u"; return; fi
   # A reader holds the store and a writer the gate, so the next one has to wait for the gate.
   "$cases" hold-read "$d" 1000 > "$top/held5" & r=$!
