@@ -1191,6 +1191,22 @@ fn work(cmd: &str, dir: &str, n: u64) -> Result<bool, StoreError> {
         std::thread::sleep(Duration::from_secs(5));
         return Ok(locked);
     }
+    // Ask in vain sixty times. Only so many threads may be left waiting.
+    if cmd == "give-up-often" {
+        println!("open");
+        flush();
+        std::thread::sleep(Duration::from_millis(600));
+        let mut refused: usize = 0;
+        for _ in 0..60 {
+            if let Err(StoreError::Locked) = s.write(Duration::from_millis(n)) {
+                refused = refused.saturating_add(1);
+            }
+        }
+        let threads = fs::read_dir("/proc/self/task").map_or(0, |all| all.count());
+        println!("held {} {}", refused, threads);
+        flush();
+        return Ok(refused == 60 && threads > 2 && threads <= 17);
+    }
     // Add 100 records in a name of its own.
     if cmd == "crowd" {
         for _ in 0..100 {
