@@ -82,8 +82,11 @@ A store is a directory holding `store.snap` (the last snapshot), `store.log`
 
 Those who wait for the store are queued by the kernel. Until now each asked again
 in growing pauses, so with many writers some were passed over for seconds. The
-format, the calls and their answers are the same, and an older version may use the
-same store meanwhile; it asks in its own way and isn't queued.
+format, the calls and their answers are the same.
+
+An older version may use the same store meanwhile, and nothing is lost. It asks in its
+own way and isn't queued, so it may wait some seconds when many others write without a
+break: start programs that still run an older version again.
 
 ## Changes in 0.2.1
 
